@@ -10,6 +10,8 @@
 //
 // Only compiled when NAM_ENABLE_A2_FAST is defined.
 
+#include <iostream>
+
 #if defined(NAM_ENABLE_A2_FAST)
 
   #include <algorithm>
