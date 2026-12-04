@@ -17,13 +17,25 @@ ParametricWaveNet::ParametricWaveNet(const int in_channels,
                                      const std::vector<LayerArrayParams>& layer_array_params,
                                      const float head_scale, std::vector<float> weights,
                                      const double expected_sample_rate, const int num_params,
-                                     std::vector<ParametricParam> param_defs)
+                                     std::vector<ParametricParam> param_defs,
+                                     CondEncoder cond_encoder)
 : WaveNet(in_channels, layer_array_params, head_scale,
           /*with_head=*/false, /*head_params=*/std::nullopt,
           std::move(weights), /*condition_dsp=*/nullptr, expected_sample_rate)
 , _num_params(num_params)
 , _param_defs(std::move(param_defs))
+, _cond_encoder(std::move(cond_encoder))
 {
+  // [Fork] Knob encoder (schema 3): its FiLM layers must be built cond_size() wide.
+  if (_cond_encoder.active())
+  {
+    if (_cond_encoder.num_params() != num_params)
+      throw std::runtime_error("ParametricWaveNet: cond_encoder knob count does not match condition_size");
+    for (const auto& lap : layer_array_params)
+      if (lap.film_condition_size != _cond_encoder.cond_size())
+        throw std::runtime_error("ParametricWaveNet: film_condition_size does not match cond_encoder cond_size");
+    _cond_vec.assign(static_cast<size_t>(_cond_encoder.cond_size()), 0.0f);
+  }
   // Safe midpoint default: every knob starts at 0.5 so the model produces audio
   // immediately without a SetKnobValues() call from the host.
   for (int i = 0; i < _num_params && i < kMaxParams; ++i) {
@@ -96,8 +108,9 @@ void ParametricWaveNet::SetMaxBufferSize(const int maxBufferSize)
   // Base class sizes _condition_input and _condition_output to 1×maxBufferSize
   // (because _get_condition_dim() returns 1).
   WaveNet::SetMaxBufferSize(maxBufferSize);
-  // _film_condition is the knob condition: separate matrix, num_params rows.
-  _film_condition.resize(_num_params, maxBufferSize);
+  // _film_condition is the knob condition: separate matrix, num_params rows
+  // ([Fork] num_params + hidden rows when a knob encoder is present).
+  _film_condition.resize(_film_rows(), maxBufferSize);
 }
 
 void ParametricWaveNet::_process_condition(const int num_frames)
@@ -109,20 +122,74 @@ void ParametricWaveNet::_process_condition(const int num_frames)
   // Step 2: broadcast the current (smoothed) knob values into _film_condition.
   // [Fork] One-pole smooth toward the atomic target each buffer to eliminate
   // zipper noise when UI sliders move. Audio thread only — no atomic on _knob_smoothed.
+  if (!_cond_encoder.active())
+  {
+    for (int k = 0; k < _num_params; ++k)
+    {
+      float target = _knob_atoms[k].load(std::memory_order_relaxed);
+      _knob_smoothed[k] += _knob_smooth_coeff * (target - _knob_smoothed[k]);
+      _film_condition.row(k).head(num_frames).fill(_knob_smoothed[k]);
+    }
+    return;
+  }
+
+  // [Fork] Knob encoder (schema 3): same smoothing, then encode the SMOOTHED knobs -- at
+  // control rate: only when they differ from the knobs the cached encoding came from (the
+  // one-pole smoother reaches a fixed point, so a resting knob costs nothing).
+  bool changed = !_enc_valid;
   for (int k = 0; k < _num_params; ++k)
   {
     float target = _knob_atoms[k].load(std::memory_order_relaxed);
     _knob_smoothed[k] += _knob_smooth_coeff * (target - _knob_smoothed[k]);
-    _film_condition.row(k).head(num_frames).fill(_knob_smoothed[k]);
+    if (_knob_smoothed[k] != _enc_knobs[k])
+      changed = true;
   }
+  if (changed)
+  {
+    _cond_encoder.encode(_knob_smoothed.data(), _cond_vec.data());
+    for (int k = 0; k < _num_params; ++k)
+      _enc_knobs[k] = _knob_smoothed[k];
+    _enc_valid = true;
+  }
+  const int rows = _cond_encoder.cond_size();
+  for (int r = 0; r < rows; ++r)
+    _film_condition.row(r).head(num_frames).fill(_cond_vec[r]);
 }
 
 // ParametricWaveNetConfig =====================================================
 
 std::unique_ptr<DSP> ParametricWaveNetConfig::create(std::vector<float> weights, const double sampleRate)
 {
+  // [Fork] Schema 3: the knob encoder's weights lead the flat list (control path first);
+  // split them off before the WaveNet consumes the rest.
+  CondEncoder enc;
+  if (cond_hidden > 0)
+  {
+    enc = CondEncoder(num_params, cond_hidden);
+    enc.take_weights_(weights);
+  }
+  // [Fork] Exact weight count for the A2 parametric topology, checked up front: WaveNet's own
+  // loader catches a surplus but would read past the end of a SHORT list.
+  if (layer_array_params.size() == 1)
+  {
+    const auto& lap = layer_array_params[0];
+    const size_t C = static_cast<size_t>(lap.channels);
+    const size_t D = static_cast<size_t>(lap.film_condition_size);
+    size_t expected = C; // rechannel
+    for (int k : lap.kernel_sizes)
+      expected += static_cast<size_t>(k) * C * C + C + C + C * C + C + 2 * C * D + 2 * C;
+    expected += static_cast<size_t>(lap.head_kernel_size) * C + 1 + 1; // head w+b, head_scale
+    if (weights.size() != expected)
+    {
+      std::ostringstream ss;
+      ss << "ParametricWaveNet: model has " << weights.size() + enc.weight_count() << " weights, expected "
+         << expected + enc.weight_count();
+      throw std::runtime_error(ss.str());
+    }
+  }
   return std::make_unique<ParametricWaveNet>(
-    in_channels, layer_array_params, head_scale, std::move(weights), sampleRate, num_params, param_defs);
+    in_channels, layer_array_params, head_scale, std::move(weights), sampleRate, num_params, param_defs,
+    std::move(enc));
 }
 
 // Config parser ===============================================================
@@ -131,7 +198,50 @@ std::unique_ptr<DSP> ParametricWaveNetConfig::create(std::vector<float> weights,
 //
 // Declared in parametric_wavenet.h so the a2_fast fast path guards through this SAME
 // function -- one source of truth for what we will and will not load.
-void require_supported_parametric_model(const nlohmann::json& config)
+namespace
+{
+[[noreturn]] void reject_cond_encoder(const std::string& why)
+{
+  throw std::runtime_error("ParametricWaveNet: schema_version 3 cond_encoder " + why
+                           + " -- refusing to guess the knob encoder (that would silently produce wrong audio).");
+}
+
+// [Fork] Validate config["parametric"]["cond_encoder"] against the ONE shape schema 3 defines
+// (see cond_encoder.h) and return its hidden width.
+int parse_cond_encoder(const nlohmann::json& par)
+{
+  const auto it = par.find("cond_encoder");
+  if (it == par.end() || !it->is_object())
+    reject_cond_encoder("block is missing or not an object");
+  const auto& ce = *it;
+  auto int_field = [&](const char* key) -> int {
+    const auto f = ce.find(key);
+    if (f == ce.end() || !f->is_number_integer())
+      reject_cond_encoder(std::string("'") + key + "' is missing or not an integer");
+    return f->get<int>();
+  };
+  auto str_field = [&](const char* key, const char* want) {
+    const auto f = ce.find(key);
+    if (f == ce.end() || !f->is_string() || f->get<std::string>() != want)
+      reject_cond_encoder(std::string("'") + key + "' must be \"" + want + "\"");
+  };
+  const int hidden = int_field("hidden");
+  if (hidden <= 0 || hidden > CondEncoder::kMaxHidden)
+    reject_cond_encoder("'hidden' " + std::to_string(hidden) + " is out of range [1, "
+                        + std::to_string(CondEncoder::kMaxHidden) + "]");
+  if (int_field("depth") != CondEncoder::kDepth)
+    reject_cond_encoder("'depth' must be " + std::to_string(CondEncoder::kDepth));
+  str_field("hidden_activation", "silu");
+  str_field("output_activation", "tanh");
+  str_field("output", "concat");
+  const int num_params = par.value("condition_size", 0);
+  if (int_field("cond_size") != num_params + hidden)
+    reject_cond_encoder("'cond_size' must equal condition_size + hidden");
+  return hidden;
+}
+} // namespace
+
+int require_supported_parametric_model(const nlohmann::json& config)
 {
   const auto& par = config.at("parametric");
 
@@ -144,6 +254,15 @@ void require_supported_parametric_model(const nlohmann::json& config)
        << "). Update this fork's parser -- loading it anyway would silently produce wrong audio.";
     throw std::runtime_error(ss.str());
   }
+  // [Fork] Schema 2 (LoRA) was removed; with the max now past it, refuse it explicitly.
+  if (schema == 2 || par.contains("lora"))
+    throw std::runtime_error("ParametricWaveNet: parametric schema_version 2 (LoRA) is no longer supported; "
+                             "its LoRA weights would be ignored and the audio would be wrong. Re-export the model.");
+  // Features of later schemas must never ride along under an older version number.
+  for (const char* key : {"film_bound", "output_limit"})
+    if (par.contains(key))
+      throw std::runtime_error(std::string("ParametricWaveNet: config.parametric.") + key
+                               + " (schema 4+) is not supported by this build.");
 
   // Absent head_mode == a pre-tagging model, which is residual by definition.
   const std::string head_mode = par.value("head_mode", std::string("residual"));
@@ -156,6 +275,20 @@ void require_supported_parametric_model(const nlohmann::json& config)
           "so it is rejected rather than played. Please retrain/re-download the model.";
     throw std::runtime_error(ss.str());
   }
+
+  // [Fork] Knob encoder: present iff schema 3, and "type" (when declared) must agree.
+  const std::string type = par.value("type", std::string());
+  if (schema == kParametricSchemaCondEncoder)
+  {
+    if (!type.empty() && type != "film+cond")
+      throw std::runtime_error("ParametricWaveNet: schema_version 3 model declares type \"" + type
+                               + "\"; only \"film+cond\" is supported.");
+    return parse_cond_encoder(par);
+  }
+  if (par.contains("cond_encoder") || type.find("cond") != std::string::npos)
+    throw std::runtime_error("ParametricWaveNet: model carries a cond_encoder but declares schema_version "
+                             + std::to_string(schema) + " (needs 3); refusing a self-contradictory file.");
+  return 0;
 }
 // [Fork] END: parametric schema guard
 
@@ -195,7 +328,8 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
   const auto& param_block = config["parametric"];
 
   // [Fork] Reject legacy/residual/untagged models and unknown schemas up front.
-  require_supported_parametric_model(config);
+  // Returns the knob encoder width (schema 3), 0 otherwise.
+  const int cond_hidden = require_supported_parametric_model(config);
 
   if (!param_block.contains("condition_size"))
     throw std::runtime_error("ParametricWaveNet: parametric block missing 'condition_size'");
@@ -286,7 +420,7 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
     off,                   // activation_post_film
     off,                   // layer1x1_post_film
     off,                   // head1x1_post_film
-    /*film_condition_size=*/ num_params);           // knob count; sets FiLM condition_dim
+    /*film_condition_size=*/ num_params + cond_hidden); // knob count (+ encoder width); FiLM condition_dim
     // Head input: the SUM of every layer's post-activation (standard WaveNet skip
     // connections). Skip-only -- LayerArray no longer carries a head-mode switch.
 
@@ -296,6 +430,7 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
   pc->head_scale = head_scale;
   pc->num_params = num_params;
   pc->param_defs = std::move(param_defs);
+  pc->cond_hidden = cond_hidden;
   return pc;
 }
 // [Fork] END: create_parametric_config_generic

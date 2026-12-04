@@ -42,6 +42,7 @@
 #include "test/test_a2_fast.cpp"
 #include "test/test_parametric_wavenet.cpp"
 #include "test/test_render_parametric.cpp"
+#include "test/test_cond_encoder.cpp"
 
 int main()
 {
@@ -515,6 +516,22 @@ int main()
   // [Fork] render_parametric CLI integration test (Gap 3): exercises the real
   // compiled tool as a subprocess.
   test_render_parametric::test_render_parametric_respects_knobs();
+
+  // [Fork] Knob-conditioning encoder (parametric schema_version 3): PyTorch reference
+  // fixtures on every path, real-time safety, and the loud rejections around it.
+  test_cond_encoder::test_encoder_math();
+  test_cond_encoder::test_single_generic_matches_pytorch();
+#if defined(NAM_ENABLE_A2_FAST)
+  test_cond_encoder::test_single_fast_matches_pytorch();
+#endif
+  test_cond_encoder::test_single_default_dispatch_matches_pytorch();
+  test_cond_encoder::test_container_both_tiers_match_pytorch();
+  test_cond_encoder::test_process_realtime_safe();
+  test_cond_encoder::test_rejects_schema_2_lora();
+  test_cond_encoder::test_rejects_schema_4_and_5();
+  test_cond_encoder::test_rejects_schema_3_without_or_contradicting_cond_encoder();
+  test_cond_encoder::test_rejects_schema_1_with_cond_encoder();
+  test_cond_encoder::test_rejects_wrong_weight_count();
 
   std::cout << "Success!" << std::endl;
 #ifdef ADDASSERT

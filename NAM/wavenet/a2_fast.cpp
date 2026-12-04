@@ -2353,7 +2353,7 @@ public:
   static constexpr int kMaxParams = ParametricWaveNet::kMaxParams;
 
   ParametricA2FastModel(std::vector<float> weights, double expected_sample_rate,
-                        int num_params, std::vector<ParametricParam> param_defs);
+                        int num_params, std::vector<ParametricParam> param_defs, int cond_hidden = 0);
   ~ParametricA2FastModel() override = default;
 
   // Thread-safe: may be called from UI thread while process() runs on audio thread.
@@ -2401,20 +2401,29 @@ private:
   std::array<Layer, kNumLayers> _layers;
 
   // Per-layer FiLM network weights.
-  // _film_net_w[li]: (2*Channels rows × _num_params cols), row-major.
+  // _film_net_w[li]: (2*Channels rows × _cond_dim cols), row-major.
   // _film_net_b[li]: 2*Channels floats.
   struct FilmLayer
   {
-    std::vector<float> net_w; // 2*Channels × _num_params, row-major
+    std::vector<float> net_w; // 2*Channels × _cond_dim, row-major
     std::vector<float> net_b; // 2*Channels
   };
   std::array<FilmLayer, kNumLayers> _film_layers;
 
-  // Per-layer precomputed gamma/beta (rebuilt each buffer from _knob_atoms).
+  // Per-layer precomputed gamma/beta (rebuilt from _knob_atoms whenever the smoothed knobs change).
   std::array<std::array<float, Channels>, kNumLayers> _film_gamma{};
   std::array<std::array<float, Channels>, kNumLayers> _film_beta{};
 
   int _num_params = 0;
+  // [Fork] Width of the vector the FiLM nets consume: _num_params, or num_params + hidden when a
+  // knob encoder (schema 3) is present. _cond_vec is its preallocated buffer.
+  int _cond_dim = 0;
+  CondEncoder _cond_encoder;
+  std::vector<float> _cond_vec;
+  // [Fork] The smoothed knobs _film_gamma/_film_beta were last computed from. Gamma/beta (and the
+  // encoder) are pure functions of them, so an unchanged knob vector skips the rebuild entirely.
+  std::array<float, kMaxParams> _film_knobs{};
+  bool _film_valid = false;
   std::vector<ParametricParam> _param_defs;
   std::array<std::atomic<float>, kMaxParams> _knob_atoms{};
   // [Fork] Per-buffer one-pole smoother — eliminates zipper noise when UI sliders move.
@@ -2486,18 +2495,26 @@ template <int Channels>
 ParametricA2FastModel<Channels>::ParametricA2FastModel(std::vector<float> weights,
                                                         double expected_sample_rate,
                                                         int num_params,
-                                                        std::vector<ParametricParam> param_defs)
+                                                        std::vector<ParametricParam> param_defs,
+                                                        int cond_hidden)
 : DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate)
 , _num_params(num_params)
+, _cond_dim(num_params + cond_hidden)
 , _param_defs(std::move(param_defs))
 {
+  if (cond_hidden > 0)
+  {
+    _cond_encoder = CondEncoder(num_params, cond_hidden);
+    _cond_encoder.take_weights_(weights); // schema 3: encoder weights lead the flat list
+  }
+  _cond_vec.assign(static_cast<size_t>(_cond_dim), 0.0f);
   for (int i = 0; i < kNumLayers; i++)
   {
     _layers[i].kernel_size = kKernelSizes[i];
     _layers[i].dilation = kDilations[i];
     _layers[i].max_lookback = (kKernelSizes[i] - 1) * kDilations[i];
     _layers[i].conv_w.assign(static_cast<size_t>(kKernelSizes[i]) * Channels * Channels, 0.0f);
-    _film_layers[i].net_w.assign(static_cast<size_t>(2 * Channels) * num_params, 0.0f);
+    _film_layers[i].net_w.assign(static_cast<size_t>(2 * Channels) * _cond_dim, 0.0f);
     _film_layers[i].net_b.assign(static_cast<size_t>(2 * Channels), 0.0f);
   }
 
@@ -2575,11 +2592,11 @@ void ParametricA2FastModel<Channels>::_load_weights(std::vector<float>& weights)
     for (int i = 0; i < Channels; i++)
       L.l1x1_b[i] = take();
 
-    // FiLM net: Conv1x1(num_params → 2*Channels, bias).
-    // Read order: for i in 2*Channels: for j in num_params.
+    // FiLM net: Conv1x1(cond_dim → 2*Channels, bias). cond_dim = num_params (+ encoder hidden).
+    // Read order: for i in 2*Channels: for j in cond_dim.
     for (int i = 0; i < 2 * Channels; i++)
-      for (int j = 0; j < _num_params; j++)
-        _film_layers[li].net_w[i * _num_params + j] = take();
+      for (int j = 0; j < _cond_dim; j++)
+        _film_layers[li].net_w[i * _cond_dim + j] = take();
     for (int i = 0; i < 2 * Channels; i++)
       _film_layers[li].net_b[i] = take();
   }
@@ -2612,24 +2629,43 @@ void ParametricA2FastModel<Channels>::_recompute_film()
   // [Fork] One-pole smooth toward the atomic target each buffer.
   // Eliminates zipper noise when UI sliders move; adds ~20 ms of imperceptible lag.
   float knobs[kMaxParams];
+  bool changed = !_film_valid;
   for (int j = 0; j < _num_params; j++) {
     float target = _knob_atoms[j].load(std::memory_order_relaxed);
     _knob_smoothed[j] += _knob_smooth_coeff * (target - _knob_smoothed[j]);
     knobs[j] = _knob_smoothed[j];
+    if (knobs[j] != _film_knobs[j])
+      changed = true;
   }
+  // [Fork] Control rate: gamma/beta (and the knob encoder) depend only on the smoothed knobs,
+  // which reach a fixed point once a knob rests -- recompute only when they moved.
+  if (!changed)
+    return;
+  for (int j = 0; j < _num_params; j++)
+    _film_knobs[j] = knobs[j];
+  _film_valid = true;
+
+  // FiLM input: the raw knobs, or [knobs, encoder(knobs)] for a schema-3 model.
+  const float* cond = knobs;
+  if (_cond_encoder.active())
+  {
+    _cond_encoder.encode(knobs, _cond_vec.data());
+    cond = _cond_vec.data();
+  }
+  const int D = _cond_dim;
 
   for (int li = 0; li < kNumLayers; li++)
   {
-    const float* w = _film_layers[li].net_w.data(); // (2C × num_params) row-major
+    const float* w = _film_layers[li].net_w.data(); // (2C × cond_dim) row-major
     const float* b = _film_layers[li].net_b.data();
     for (int i = 0; i < Channels; i++)
     {
       float g = b[i];
       float beta = b[Channels + i];
-      for (int j = 0; j < _num_params; j++)
+      for (int j = 0; j < D; j++)
       {
-        g    += w[i           * _num_params + j] * knobs[j];
-        beta += w[(Channels + i) * _num_params + j] * knobs[j];
+        g    += w[i           * D + j] * cond[j];
+        beta += w[(Channels + i) * D + j] * cond[j];
       }
       _film_gamma[li][i] = g;
       _film_beta[li][i]  = beta;
@@ -3809,7 +3845,8 @@ void ParametricA2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** o
   if (num_frames > GetMaxBufferSize())
     SetMaxBufferSize(num_frames);
 
-  // Rebuild per-layer gamma/beta from knob atomics (cheap: 23 × num_params × 2C FMAs).
+  // Rebuild per-layer gamma/beta from knob atomics when the smoothed knobs moved
+  // (cheap: 23 × cond_dim × 2C FMAs, plus the knob encoder for a schema-3 model).
   _recompute_film();
 
   const NAM_SAMPLE* in0 = input[0];
@@ -3868,13 +3905,14 @@ struct ParametricA2FastConfig : public ModelConfig
 {
   int channels = 0;
   int num_params = 0;
+  int cond_hidden = 0; // [Fork] knob encoder width (schema 3); 0 = none
   std::vector<ParametricParam> param_defs;
 
   template <int C>
   std::unique_ptr<DSP> _make(std::vector<float>&& weights, double sampleRate)
   {
     return std::make_unique<ParametricA2FastModel<C>>(std::move(weights), sampleRate,
-                                                      num_params, param_defs);
+                                                      num_params, param_defs, cond_hidden);
   }
 
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
@@ -4096,8 +4134,11 @@ bool is_parametric_a2_shape(const nlohmann::json& config, int* channels, int* nu
   // -- falls through to the generic path, which then refuses schema_version 2 outright via
   // require_supported_parametric_model(). Fails safe: an absent key defaults to "film", so
   // no pre-existing export is affected.
+  // [Fork] "film+cond" (schema 3, knob encoder) is fast-path eligible too: the encoder only
+  // widens the FiLM input, which _recompute_film() handles at control rate. Whether the
+  // encoder block is actually valid is decided by require_supported_parametric_model().
   const std::string type = param_it->value("type", std::string("film"));
-  if (type != "film")
+  if (type != "film" && type != "film+cond")
     return false;
 
   if (channels)
@@ -4147,11 +4188,12 @@ std::unique_ptr<ModelConfig> create_parametric_a2_fast_config(const nlohmann::js
 
   // [Fork] Reject legacy/residual/untagged models and unknown schemas (shared guard,
   // also used by the generic path). Skip-only: there is no head to select.
-  require_supported_parametric_model(config);
+  const int cond_hidden = require_supported_parametric_model(config);
 
   auto out = std::make_unique<ParametricA2FastConfig>();
   out->channels   = ch;
   out->num_params = np;
+  out->cond_hidden = cond_hidden;
   out->param_defs = std::move(param_defs);
   return out;
 }

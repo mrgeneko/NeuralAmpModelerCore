@@ -61,6 +61,7 @@
 #include "model.h"
 #include "../model_config.h"
 #include "a2_fast.h"
+#include "cond_encoder.h"
 #include "json.hpp"
 
 #include <array>
@@ -111,14 +112,22 @@ struct ParametricParam
 /// between cc0a4a8 and the LoRA removal; a schema_version 2 model now hits the fail-loud
 /// check in require_supported_parametric_model() and is refused rather than silently
 /// mis-parsed with its LoRA weights ignored.
-constexpr int kMaxParametricSchemaVersion = 1;
+/// 3 = FiLM fed by a knob-conditioning encoder (config["parametric"]["cond_encoder"], see
+/// cond_encoder.h). Schema 4+ (FiLM gamma/beta bound, output limiter) is refused.
+constexpr int kMaxParametricSchemaVersion = 3;
+
+/// \brief The schema that adds config["parametric"]["cond_encoder"].
+constexpr int kParametricSchemaCondEncoder = 3;
 
 /// \brief Validate a parametric model is loadable: known schema, and a SKIP head.
 ///
-/// Throws with an actionable message on a legacy/residual/untagged model or a schema newer
-/// than we understand. We never guess: a misread head silently yields wrong audio.
+/// Throws with an actionable message on a legacy/residual/untagged model, a schema newer
+/// than we understand, the removed schema 2 (LoRA), or a schema-3 file whose cond_encoder
+/// block is missing or declares a shape this build does not implement (and on a schema-1
+/// file that carries one). We never guess: a misread model silently yields wrong audio.
 /// \param config The "config" sub-object of a ParametricWaveNet model entry.
-void require_supported_parametric_model(const nlohmann::json& config);
+/// \return The knob encoder's hidden width (0 = no encoder, i.e. schema 1).
+int require_supported_parametric_model(const nlohmann::json& config);
 // [Fork] END: parametric schema guard
 
 /// \brief WaveNet conditioned on external knob values via per-layer FiLM modules.
@@ -136,9 +145,14 @@ public:
   /// \param expected_sample_rate  Sample rate the model was trained at (-1 if unknown).
   /// \param num_params         Number of knobs (= condition_size from the parametric block).
   /// \param param_defs         Per-knob metadata (name/min/max/default).
+  /// \param cond_encoder       [Fork] Knob encoder with its weights already loaded (schema 3),
+  ///                           or a default (inactive) one. When active, `weights` must NOT
+  ///                           contain the encoder's leading floats, and the layer array's
+  ///                           film_condition_size must equal cond_encoder.cond_size().
   ParametricWaveNet(int in_channels, const std::vector<LayerArrayParams>& layer_array_params,
                     float head_scale, std::vector<float> weights, double expected_sample_rate,
-                    int num_params, std::vector<ParametricParam> param_defs);
+                    int num_params, std::vector<ParametricParam> param_defs,
+                    CondEncoder cond_encoder = CondEncoder());
 
   /// \brief Update knob values. May be called from any thread while process() runs.
   void SetKnobValues(const std::vector<float>& values) override;
@@ -173,9 +187,18 @@ private:
   int _num_params;
   std::vector<ParametricParam> _param_defs;
 
-  // Knob condition matrix: _num_params rows × maxBufferSize columns.
+  // Knob condition matrix: _film_rows() rows × maxBufferSize columns.
   // Each column is identical — knobs are constant across all frames in a buffer.
   Eigen::MatrixXf _film_condition;
+
+  // [Fork] Knob encoder (schema 3). Inactive for schema-1 models, whose path is unchanged.
+  // _cond_vec holds the encoded cond for _enc_knobs (the smoothed knobs it was computed
+  // from); the encoder re-runs only when the smoothed knobs change. Audio thread only.
+  CondEncoder _cond_encoder;
+  std::vector<float> _cond_vec;
+  std::array<float, kMaxParams> _enc_knobs{};
+  bool _enc_valid = false;
+  int _film_rows() const { return _cond_encoder.active() ? _cond_encoder.cond_size() : _num_params; }
 
   // Atomic storage for knob values. UI thread writes, audio thread reads.
   std::array<std::atomic<float>, kMaxParams> _knob_atoms{};
@@ -202,6 +225,7 @@ struct ParametricWaveNetConfig : public ModelConfig
   float head_scale;
   int num_params;
   std::vector<ParametricParam> param_defs;
+  int cond_hidden = 0; // [Fork] knob encoder width (schema 3); 0 = none
 
   ParametricWaveNetConfig() = default;
   ParametricWaveNetConfig(ParametricWaveNetConfig&&) = default;
