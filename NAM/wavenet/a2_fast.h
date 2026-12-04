@@ -19,14 +19,10 @@
 // Follow-up optimizations (unrolled GEMV, tap-major nest, factored
 // per-kernel-size helpers) plug into the same class.
 
-#if defined(NAM_ENABLE_A2_FAST)
+#include <array>
 
-  #include <array>
-  #include <memory>
-
-  #include "../model_config.h"
-  #include "json.hpp"
-
+// [Fork] The topology constants are outside the guard: the generic parametric
+// construction (parametric_wavenet.cpp) uses them with the fast path compiled out.
 namespace nam
 {
 namespace wavenet
@@ -48,6 +44,24 @@ inline constexpr std::array<int, kNumLayers> kKernelSizes = {
 /// \brief Per-layer dilations (fixed pattern shared by A2 standard + nano).
 inline constexpr std::array<int, kNumLayers> kDilations = {
   1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
+
+} // namespace a2_fast
+} // namespace wavenet
+} // namespace nam
+
+#if defined(NAM_ENABLE_A2_FAST)
+
+  #include <memory>
+
+  #include "../model_config.h"
+  #include "json.hpp"
+
+namespace nam
+{
+namespace wavenet
+{
+namespace a2_fast
+{
 
 /// \brief Strict detector: returns true iff config matches the A2 shape.
 /// \param config   The "config" sub-object from a .nam WaveNet entry.
