@@ -528,7 +528,8 @@ int main()
   test_cond_encoder::test_container_both_tiers_match_pytorch();
   test_cond_encoder::test_process_realtime_safe();
   test_cond_encoder::test_rejects_schema_2_lora();
-  test_cond_encoder::test_rejects_schema_4_and_5();
+  test_cond_encoder::test_accepts_schema_4_bounds();
+  test_cond_encoder::test_rejects_schema_5_and_misplaced_bounds();
   test_cond_encoder::test_rejects_schema_3_without_or_contradicting_cond_encoder();
   test_cond_encoder::test_rejects_schema_1_with_cond_encoder();
   test_cond_encoder::test_rejects_wrong_weight_count();

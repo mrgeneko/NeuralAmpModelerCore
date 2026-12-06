@@ -1,6 +1,7 @@
 #include "parametric_wavenet.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 
@@ -187,9 +188,12 @@ std::unique_ptr<DSP> ParametricWaveNetConfig::create(std::vector<float> weights,
       throw std::runtime_error(ss.str());
     }
   }
-  return std::make_unique<ParametricWaveNet>(
+  auto model = std::make_unique<ParametricWaveNet>(
     in_channels, layer_array_params, head_scale, std::move(weights), sampleRate, num_params, param_defs,
     std::move(enc));
+  // [Fork, schema 4] Bounds carry no weights; apply them to the freshly built layers.
+  model->ConfigureBounds(film_gamma_bound, film_beta_bound, activation_bound);
+  return model;
 }
 
 // Config parser ===============================================================
@@ -258,11 +262,17 @@ int require_supported_parametric_model(const nlohmann::json& config)
   if (schema == 2 || par.contains("lora"))
     throw std::runtime_error("ParametricWaveNet: parametric schema_version 2 (LoRA) is no longer supported; "
                              "its LoRA weights would be ignored and the audio would be wrong. Re-export the model.");
-  // Features of later schemas must never ride along under an older version number.
-  for (const char* key : {"film_bound", "output_limit"})
-    if (par.contains(key))
-      throw std::runtime_error(std::string("ParametricWaveNet: config.parametric.") + key
-                               + " (schema 4+) is not supported by this build.");
+  // The output limiter (schema 5) is never supported: it is refused at every schema.
+  if (par.contains("output_limit"))
+    throw std::runtime_error("ParametricWaveNet: config.parametric.output_limit (schema 5) is not supported "
+                             "by this build. Re-export the model with the limiter off.");
+  // Bounds are schema 4. A lower schema number must never carry them: an older build would ignore
+  // them and play the model wrong without an error.
+  if (schema < kParametricSchemaBounds)
+    for (const char* key : {"film_bound", "activation_bound"})
+      if (par.contains(key))
+        throw std::runtime_error(std::string("ParametricWaveNet: config.parametric.") + key
+                                 + " needs schema_version 4 (model declares " + std::to_string(schema) + ").");
 
   // Absent head_mode == a pre-tagging model, which is residual by definition.
   const std::string head_mode = par.value("head_mode", std::string("residual"));
@@ -285,12 +295,70 @@ int require_supported_parametric_model(const nlohmann::json& config)
                                + "\"; only \"film+cond\" is supported.");
     return parse_cond_encoder(par);
   }
+  // [Fork, schema 4] Bounds, with the knob encoder optional. The declared type must agree with what
+  // is present, and the limiter must not be mixed in.
+  if (schema == kParametricSchemaBounds)
+  {
+    if (!type.empty() && type.find("+bound") == std::string::npos)
+      throw std::runtime_error("ParametricWaveNet: schema_version 4 model declares type \"" + type
+                               + "\" without \"+bound\".");
+    if (type.find("+limit") != std::string::npos || type.find("+lora") != std::string::npos)
+      throw std::runtime_error("ParametricWaveNet: schema_version 4 model declares type \"" + type
+                               + "\"; the limiter and LoRA are not supported by this build.");
+    const bool has_cond_type = type.find("+cond") != std::string::npos;
+    if (has_cond_type != par.contains("cond_encoder"))
+      throw std::runtime_error("ParametricWaveNet: schema_version 4 cond_encoder block and declared type \""
+                               + type + "\" disagree; refusing a self-contradictory file.");
+    return par.contains("cond_encoder") ? parse_cond_encoder(par) : 0;
+  }
   if (par.contains("cond_encoder") || type.find("cond") != std::string::npos)
     throw std::runtime_error("ParametricWaveNet: model carries a cond_encoder but declares schema_version "
                              + std::to_string(schema) + " (needs 3); refusing a self-contradictory file.");
   return 0;
 }
 // [Fork] END: parametric schema guard
+
+// [Fork, schema 4] Soft bounds read from config["parametric"]. Absent = 0 = off, which is what every
+// earlier schema means. Values must be finite numbers; a malformed bound would silently change audio.
+namespace
+{
+struct ParametricBounds
+{
+  float gamma = 0.0f;
+  float beta = 0.0f;
+  float activation = 0.0f;
+};
+
+ParametricBounds parse_bounds(const nlohmann::json& par)
+{
+  auto number = [](const nlohmann::json& j, const char* what) -> float {
+    if (!j.is_number())
+      throw std::runtime_error(std::string("ParametricWaveNet: ") + what + " must be a number");
+    const double v = j.get<double>();
+    if (!std::isfinite(v))
+      throw std::runtime_error(std::string("ParametricWaveNet: ") + what + " must be finite");
+    return static_cast<float>(v);
+  };
+  ParametricBounds out;
+  if (par.contains("film_bound"))
+  {
+    const auto& fb = par.at("film_bound");
+    if (!fb.is_object())
+      throw std::runtime_error("ParametricWaveNet: film_bound must be an object {\"gamma\", \"beta\"}");
+    if (fb.contains("gamma"))
+      out.gamma = number(fb.at("gamma"), "film_bound.gamma");
+    if (fb.contains("beta"))
+      out.beta = number(fb.at("beta"), "film_bound.beta");
+  }
+  if (par.contains("activation_bound"))
+  {
+    out.activation = number(par.at("activation_bound"), "activation_bound");
+    if (out.activation < 0.0f)
+      throw std::runtime_error("ParametricWaveNet: activation_bound must be >= 0 (0 = off)");
+  }
+  return out;
+}
+} // namespace
 
 // [Fork] BEGIN: generic construction factored out of create_parametric_config so
 // tests can build the reference (non-fast-path) model directly, independent of whether
@@ -330,6 +398,7 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
   // [Fork] Reject legacy/residual/untagged models and unknown schemas up front.
   // Returns the knob encoder width (schema 3), 0 otherwise.
   const int cond_hidden = require_supported_parametric_model(config);
+  const ParametricBounds bounds = parse_bounds(param_block); // [Fork, schema 4]
 
   if (!param_block.contains("condition_size"))
     throw std::runtime_error("ParametricWaveNet: parametric block missing 'condition_size'");
@@ -431,6 +500,9 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
   pc->num_params = num_params;
   pc->param_defs = std::move(param_defs);
   pc->cond_hidden = cond_hidden;
+  pc->film_gamma_bound = bounds.gamma;
+  pc->film_beta_bound = bounds.beta;
+  pc->activation_bound = bounds.activation;
   return pc;
 }
 // [Fork] END: create_parametric_config_generic
@@ -449,7 +521,12 @@ std::unique_ptr<ModelConfig> create_parametric_config(const nlohmann::json& conf
     // [Fork] Skip-only: ParametricA2FastModel always accumulates _head_sum, so there
     // is nothing to dispatch on beyond the channel width.
     int fast_channels = 0, fast_num_params = 0;
-    if (a2_fast::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
+    // [Fork, schema 4] The fast kernels implement no soft bounds, so a bounded model must take the
+    // generic path. Playing it on the fast path would silently drop the bounds.
+    const bool has_bounds = config.contains("parametric")
+                            && (config["parametric"].contains("film_bound")
+                                || config["parametric"].contains("activation_bound"));
+    if (!has_bounds && a2_fast::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
       return a2_fast::create_parametric_a2_fast_config(config, sampleRate);
   }
 #endif

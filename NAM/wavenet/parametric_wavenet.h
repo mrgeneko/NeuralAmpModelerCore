@@ -113,11 +113,17 @@ struct ParametricParam
 /// check in require_supported_parametric_model() and is refused rather than silently
 /// mis-parsed with its LoRA weights ignored.
 /// 3 = FiLM fed by a knob-conditioning encoder (config["parametric"]["cond_encoder"], see
-/// cond_encoder.h). Schema 4+ (FiLM gamma/beta bound, output limiter) is refused.
-constexpr int kMaxParametricSchemaVersion = 3;
+/// cond_encoder.h).
+/// 4 = schema 3 plus soft bounds: config["parametric"]["film_bound"] {"gamma", "beta"} (FiLM
+/// gamma/beta soft ceilings) and optional config["parametric"]["activation_bound"] S (h = S*tanh(h/S)
+/// after FiLM). The cond_encoder is optional at this schema. The output limiter (schema 5) is refused.
+constexpr int kMaxParametricSchemaVersion = 4;
 
 /// \brief The schema that adds config["parametric"]["cond_encoder"].
 constexpr int kParametricSchemaCondEncoder = 3;
+
+/// \brief The schema that adds config["parametric"]["film_bound"] and ["activation_bound"].
+constexpr int kParametricSchemaBounds = 4;
 
 /// \brief Validate a parametric model is loadable: known schema, and a SKIP head.
 ///
@@ -166,6 +172,13 @@ public:
   // Recomputes DC blocker coefficient for the new sample rate and resets blocker state.
   // prewarm() called after Reset() naturally drives the blocker to steady state.
   void Reset(double sampleRate, int maxBufferSize) override;
+
+  /// \brief [Fork, schema 4] Apply the FiLM gamma/beta soft bounds and the activation bound to every
+  ///        layer (see config["parametric"]["film_bound"] / ["activation_bound"]). 0 = off.
+  void ConfigureBounds(float gamma_bound, float beta_bound, float activation_bound)
+  {
+    _set_layer_bounds(gamma_bound, beta_bound, activation_bound);
+  }
 
 protected:
   // Returns 1 so that WaveNet::SetMaxBufferSize sizes _condition_input and _condition_output to 1×N.
@@ -226,6 +239,10 @@ struct ParametricWaveNetConfig : public ModelConfig
   int num_params;
   std::vector<ParametricParam> param_defs;
   int cond_hidden = 0; // [Fork] knob encoder width (schema 3); 0 = none
+  // [Fork, schema 4] Soft bounds; 0 = off (every model before schema 4).
+  float film_gamma_bound = 0.0f;
+  float film_beta_bound = 0.0f;
+  float activation_bound = 0.0f;
 
   ParametricWaveNetConfig() = default;
   ParametricWaveNetConfig(ParametricWaveNetConfig&&) = default;
