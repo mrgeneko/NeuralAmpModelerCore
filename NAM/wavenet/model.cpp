@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <math.h>
@@ -132,6 +133,30 @@ void nam::wavenet::detail::Layer::SetMaxBufferSize(const int maxBufferSize)
     this->_head1x1_post_film->SetMaxBufferSize(maxBufferSize);
 }
 
+// [Fork, schema 4]
+void nam::wavenet::detail::Layer::SetActivationPreFilmBounds(const float gamma_bound, const float beta_bound)
+{
+  if (this->_activation_pre_film)
+    this->_activation_pre_film->SetBounds(gamma_bound, beta_bound);
+}
+
+// [Fork, schema 4]
+void nam::wavenet::detail::LayerArray::SetLayerBounds(const float gamma_bound, const float beta_bound, const float activation_bound)
+{
+  for (auto& layer : this->_layers)
+  {
+    layer.SetActivationPreFilmBounds(gamma_bound, beta_bound);
+    layer.SetActivationBound(activation_bound);
+  }
+}
+
+// [Fork, schema 4]
+void nam::wavenet::WaveNet::_set_layer_bounds(const float gamma_bound, const float beta_bound, const float activation_bound)
+{
+  for (auto& la : this->_layer_arrays)
+    la.SetLayerBounds(gamma_bound, beta_bound, activation_bound);
+}
+
 void nam::wavenet::detail::Layer::set_weights_(std::vector<float>::iterator& weights)
 {
   this->_conv.set_weights_(weights);
@@ -213,6 +238,15 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
   if (this->_activation_pre_film)
   {
     this->_activation_pre_film->Process_(this->_z, fc, num_frames); // fc = knobs (ParametricWaveNet) or audio
+    // [Fork, schema 4] Soft saturation after FiLM, before the activation: h = S*tanh(h/S).
+    if (this->_activation_bound > 0.0f)
+    {
+      const float S = this->_activation_bound;
+      Eigen::Ref<Eigen::MatrixXf> z = this->_z.leftCols(num_frames);
+      for (int c = 0; c < z.cols(); c++)
+        for (int r = 0; r < z.rows(); r++)
+          z(r, c) = S * std::tanh(z(r, c) / S);
+    }
   }
 
   // Step 2 & 3: activation and 1x1
@@ -440,8 +474,10 @@ long nam::wavenet::detail::LayerArray::get_receptive_field() const
 void nam::wavenet::detail::LayerArray::Process(const Eigen::MatrixXf& layer_inputs, const Eigen::MatrixXf& condition,
                                                const int num_frames, const Eigen::MatrixXf* film_condition)
 {
-  // Zero head inputs accumulator (first layer array)
-  this->_head_inputs.setZero();
+  // Zero head inputs accumulator (first layer array). Only the first num_frames columns are ever
+  // read this call, so zeroing the whole maxBufferSize-wide buffer is wasted work when the host
+  // processes blocks smaller than the maximum it reserved.
+  this->_head_inputs.leftCols(num_frames).setZero();
   ProcessInner(layer_inputs, condition, num_frames, film_condition);
 }
 
@@ -797,12 +833,12 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
   if (this->_post_stack_head != nullptr)
   {
     assert(final_head_outputs.rows() == this->_post_stack_head->in_channels());
-    const int head_in = this->_post_stack_head->in_channels();
-    for (int ch = 0; ch < head_in; ch++)
-    {
-      for (int s = 0; s < num_frames; s++)
-        this->_scaled_head_scratch(ch, s) = this->_head_scale * final_head_outputs(ch, s);
-    }
+    // _scaled_head_scratch is sized (in_channels, maxBufferSize), and the assert above pins
+    // final_head_outputs to the same row count, so this is a straight scaled copy of the block.
+    // Expressed as one Eigen expression rather than a nested loop: the manual loop walked the
+    // column-major matrix with a row-major access pattern, striding by in_channels per step.
+    this->_scaled_head_scratch.leftCols(num_frames).noalias() =
+      this->_head_scale * final_head_outputs.leftCols(num_frames);
     this->_post_stack_head->process(this->_scaled_head_scratch, num_frames);
     const Eigen::MatrixXf& head_out = this->_post_stack_head->get_last_output();
     assert(head_out.rows() == out_channels);

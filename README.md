@@ -27,11 +27,17 @@ all continue to work unchanged.
   generic and fast paths between `cc0a4a8` and this removal. It was withdrawn because it never
   paid off on shipped ESR: on the one device where both were trained, the FiLM-only bundle was
   the better model, and widening a tier lifts the same capacity ceiling with no schema bump and
-  no minimum core version. `kMaxParametricSchemaVersion` is back to **1**, so a
+  no minimum core version. `kMaxParametricSchemaVersion` went back to **1** (it is now 3, see below), and a
   `schema_version` 2 (`film+lora`) model is now **refused loudly** by
   `require_supported_parametric_model()` rather than loaded with its LoRA weights silently
   ignored. FiLM-only models — every model in use — are unaffected. See git history at
   `cc0a4a8`/`35456c9` if it ever needs reviving.
+* **Knob-conditioning encoder (parametric `schema_version` 3).** A `film+cond` model puts a small MLP in
+  front of every FiLM layer, `cond = [knobs, tanh(W2·silu(W1·knobs + b1) + b2)]`, so gamma/beta are no longer
+  affine in knob position. Its weights lead the flat weight list; the shape is declared under
+  `config.parametric.cond_encoder` (depth 2, SiLU/tanh, concat), and anything else is refused. The encoder runs at
+  control rate — only when the smoothed knobs change — on both the generic and the fast path. Schema 4+ (FiLM
+  gamma/beta bound, output limiter) is still refused. See `NAM/wavenet/cond_encoder.h`.
 * **Slimmable / multi-tier models.** `ContainerModel` holds several submodels at different capacities
   (e.g. a small/fast tier and a large/accurate tier) and switches between them at runtime via
   `SetSlimmableSize()`. Adds `GetAllowedSizes()` (the discrete sizes/channel-counts a host can pick between)

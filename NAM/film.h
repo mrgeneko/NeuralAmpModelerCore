@@ -2,6 +2,7 @@
 
 #include <Eigen/Dense>
 #include <cassert>
+#include <cmath>
 #include <vector>
 
 #include "compiler.h"
@@ -51,6 +52,7 @@ public:
     _output.resize(get_input_dim(), maxBufferSize);
     // [Fork] Preallocate the scale/shift cache buffers so Process() never allocates.
     _scale_shift_broadcast.resize(_cond_to_scale_shift.get_out_channels(), maxBufferSize);
+    _bounded_scale_shift.resize(_cond_to_scale_shift.get_out_channels(), maxBufferSize);
     _cached_condition.resize(get_condition_dim());
     _cache_valid = false;
   }
@@ -72,6 +74,18 @@ public:
   long get_input_dim() const
   {
     return _do_shift ? (_cond_to_scale_shift.get_out_channels() / 2) : _cond_to_scale_shift.get_out_channels();
+  }
+
+  /// \brief Set the FiLM gamma/beta soft bounds (schema 4; see param_train.py FiLM.gamma_beta)
+  ///
+  /// gamma_bound G: 0 = unbounded; G > 0: gamma = 1 + G*tanh((raw-1)/G) (gamma in (1-G, 1+G));
+  ///                G < 0: positive-only gamma = (1+|G|)*sigmoid((1+|G|)/|G|*(raw-1) - log|G|).
+  /// beta_bound B: 0 = unbounded; B > 0: beta = B*tanh(raw/B).
+  /// Applied to the raw conv1x1 output before the affine, exactly as the trainer does.
+  void SetBounds(const float gamma_bound, const float beta_bound)
+  {
+    _gamma_bound = gamma_bound;
+    _beta_bound = beta_bound;
   }
 
   /// \brief Process input with conditioning
@@ -149,6 +163,11 @@ public:
       _cache_valid = false; // block's scale/shift vary per frame; nothing single to cache
       scale_shift_src = &_cond_to_scale_shift.GetOutput();
     }
+    // [Fork, schema 4] Soft-bound gamma/beta before the affine, as the trainer does. Bounds of 0
+    // (every pre-schema-4 model) leave the path untouched. The bounded copy is per-frame, so the
+    // constant-condition cache above still holds the RAW conv output, which is what it should cache.
+    if (_gamma_bound != 0.0f || _beta_bound > 0.0f)
+      scale_shift_src = &ApplyBounds(*scale_shift_src, num_frames);
     const auto& scale_shift = *scale_shift_src;
 
 #ifdef NAM_USE_INLINE_GEMM
@@ -279,5 +298,42 @@ private:
   Eigen::MatrixXf _scale_shift_broadcast; // (shift?2:1)*input_dim x maxBufferSize; each col identical
   Eigen::VectorXf _cached_condition; // condition_dim; the condition the cache was built for
   bool _cache_valid = false;
+
+  // [Fork, schema 4] Soft bounds on gamma/beta (see SetBounds). Zero = unbounded.
+  float _gamma_bound = 0.0f;
+  float _beta_bound = 0.0f;
+  Eigen::MatrixXf _bounded_scale_shift; // (shift?2:1)*input_dim x maxBufferSize; bounded copy
+
+  // Returns the bounded copy of the raw scale/shift for the first num_frames columns. Rows
+  // [0, input_dim) are gamma and, when shifting, rows [input_dim, 2*input_dim) are beta.
+  const Eigen::MatrixXf& ApplyBounds(const Eigen::MatrixXf& raw, const int num_frames)
+  {
+    const int D = static_cast<int>(get_input_dim());
+    const float G = _gamma_bound;
+    const float B = _beta_bound;
+    for (int f = 0; f < num_frames; f++)
+    {
+      for (int i = 0; i < D; i++)
+      {
+        const float r = raw(i, f);
+        float g = r;
+        if (G > 0.0f)
+          g = 1.0f + G * std::tanh((r - 1.0f) / G);
+        else if (G < 0.0f)
+        {
+          const float a = -G;
+          const float z = (1.0f + a) / a * (r - 1.0f) - std::log(a);
+          g = (1.0f + a) / (1.0f + std::exp(-z));
+        }
+        _bounded_scale_shift(i, f) = g;
+        if (_do_shift)
+        {
+          const float rb = raw(D + i, f);
+          _bounded_scale_shift(D + i, f) = (B > 0.0f) ? B * std::tanh(rb / B) : rb;
+        }
+      }
+    }
+    return _bounded_scale_shift;
+  }
 };
 } // namespace nam
