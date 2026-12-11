@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include "test/test_activations.cpp"
+#include "test/test_activations_realtime_safe.cpp"
 #include "test/test_conv1d.cpp"
 #include "test/test_conv_1x1.cpp"
 #include "test/test_convnet.cpp"
@@ -11,6 +12,7 @@
 #include "test/test_film_realtime_safe.cpp"
 #include "test/test_fast_lut.cpp"
 #include "test/test_get_dsp.cpp"
+#include "test/test_get_dsp_wav.cpp"
 #include "test/test_ring_buffer.cpp"
 #include "test/test_wavenet/test_layer.cpp"
 #include "test/test_wavenet/test_layer_array.cpp"
@@ -29,19 +31,24 @@
 #include "test/test_linear.cpp"
 #include "test/test_lstm.cpp"
 #include "test/test_lstm_realtime_safe.cpp"
+#include "test/test_nam_file.cpp"
 #include "test/test_wavenet_configurable_gating.cpp"
 #include "test/test_noncontiguous_blocks.cpp"
 #include "test/test_extensible.cpp"
 #include "test/test_container.cpp"
+#include "test/test_sequential.cpp"
 #include "test/test_render_slim.cpp"
 #include "test/test_slimmable_wavenet.cpp"
 #include "test/test_a2_fast.cpp"
 #include "test/test_parametric_wavenet.cpp"
 #include "test/test_render_parametric.cpp"
+#include "test/test_cond_encoder.cpp"
 
 int main()
 {
   std::cout << "Running tests..." << std::endl;
+  test_get_dsp_wav::test_formats_and_configuration();
+  test_get_dsp_wav::test_invalid_files();
   // TODO Automatically loop, catch exceptions, log results
 
   test_activations::TestFastTanh::test_core_function();
@@ -64,6 +71,9 @@ int main()
   test_activations::TestPReLU::test_wrong_number_of_channels_matrix();
   test_activations::TestPReLU::test_wrong_size_array();
   test_activations::TestPReLU::test_valid_array_size();
+
+  test_activations_realtime_safe::test_prelu_apply_matrix_realtime_safe();
+  test_activations_realtime_safe::test_prelu_apply_pointer_realtime_safe();
 
   // Typed ActivationConfig tests
   test_activations::TestTypedActivationConfig::test_simple_config();
@@ -93,9 +103,19 @@ int main()
   test_dsp::test_reset_and_prewarm_restores_prewarm_on_throw();
   test_dsp::test_scoped_prewarm_on_reset_default();
 
+  test_linear::test_channel_mappings();
+  test_linear::test_channel_validation();
+  test_linear::test_channel_mapping_in_place();
+  test_linear::test_arbitrary_sample_rate_capability();
+  test_linear::test_sample_rate_known_values();
+  test_linear::test_sample_rate_fractional_and_fft();
+  test_linear::test_sample_rate_short_unknown_and_invalid();
+  test_linear::test_sample_rate_multichannel_realtime_safe();
   test_linear::test_direct_known_values();
   test_linear::test_fft_matches_direct_irregular_chunks();
   test_linear::test_auto_selection();
+  test_linear::test_fft_dispatch_table();
+  test_linear::test_fft_impulse_response_across_dispatch_sizes();
   test_linear::test_parse_implementation();
   test_linear::test_direct_process_realtime_safe();
   test_linear::test_fft_process_realtime_safe();
@@ -302,6 +322,8 @@ int main()
 
   test_get_dsp::test_gets_input_level();
   test_get_dsp::test_gets_output_level();
+  test_get_dsp::test_empty_nam_file_throws_validation_error();
+  test_get_dsp::test_malformed_nam_file_throws_validation_error();
   test_get_dsp::test_null_input_level();
   test_get_dsp::test_null_output_level();
   test_get_dsp::test_version_patch_one_beyond_supported();
@@ -314,6 +336,10 @@ int main()
   test_get_dsp::test_get_dsp_prewarm_option_suppresses_constructor_reset_prewarm();
   test_get_dsp::test_get_dsp_prewarm_option_forces_constructor_reset_prewarm();
   test_get_dsp::test_get_dsp_with_returned_config_constructs_once();
+
+  test_nam_file::test_accepts_minimum_valid_file();
+  test_nam_file::test_rejects_non_object_json();
+  test_nam_file::test_rejects_missing_required_keys();
 
   // Finally, some end-to-end tests.
   test_get_dsp::test_load_and_process_nam_files();
@@ -345,6 +371,21 @@ int main()
   // [Fork] ContainerModel knob-API delegation (Gap 2)
   test_container::test_container_knob_accessors_delegate_to_first_submodel();
   test_container::test_container_set_knob_values_reaches_inactive_submodel();
+
+  // Sequential tests
+  test_sequential::test_sequential_loads_canonical_container_envelope();
+  test_sequential::test_sequential_loads_from_file_path();
+  test_sequential::test_sequential_process_matches_manual_series();
+  test_sequential::test_sequential_process_is_realtime_safe_after_warmup();
+  test_sequential::test_sequential_rejects_blocks_larger_than_reset_maximum();
+  test_sequential::test_sequential_rejects_lowercase_architecture();
+  test_sequential::test_sequential_accepts_nested_sequential_child();
+  test_sequential::test_sequential_rejects_empty_models();
+  test_sequential::test_sequential_rejects_nonempty_top_level_weights();
+  test_sequential::test_sequential_rejects_legacy_bare_child_configs();
+  test_sequential::test_sequential_rejects_sample_rate_mismatch();
+  test_sequential::test_sequential_rejects_top_level_sample_rate_mismatch();
+  test_sequential::test_sequential_rejects_channel_mismatch();
 
   // Render --slim tests
   test_render_slim::test_slim_changes_output();
@@ -398,6 +439,9 @@ int main()
   test_a2_fast::test_parametric_skip_matches_generic_width7();
   test_a2_fast::test_parametric_skip_matches_generic_standard();
   test_a2_fast::test_parametric_skip_matches_generic_width9();
+  test_a2_fast::test_parametric_odd_block_sizes_match_generic_all_widths();
+  test_a2_fast::test_matches_generic_odd_block_sizes_all_widths();
+  test_a2_fast::test_silence_gap_all_widths();
   test_a2_fast::test_parametric_matches_generic_nano();
   test_a2_fast::test_parametric_matches_generic_medium();
   test_a2_fast::test_parametric_matches_generic_width5();
@@ -472,6 +516,23 @@ int main()
   // [Fork] render_parametric CLI integration test (Gap 3): exercises the real
   // compiled tool as a subprocess.
   test_render_parametric::test_render_parametric_respects_knobs();
+
+  // [Fork] Knob-conditioning encoder (parametric schema_version 3): PyTorch reference
+  // fixtures on every path, real-time safety, and the loud rejections around it.
+  test_cond_encoder::test_encoder_math();
+  test_cond_encoder::test_single_generic_matches_pytorch();
+#if defined(NAM_ENABLE_A2_FAST)
+  test_cond_encoder::test_single_fast_matches_pytorch();
+#endif
+  test_cond_encoder::test_single_default_dispatch_matches_pytorch();
+  test_cond_encoder::test_container_both_tiers_match_pytorch();
+  test_cond_encoder::test_process_realtime_safe();
+  test_cond_encoder::test_rejects_schema_2_lora();
+  test_cond_encoder::test_accepts_schema_4_bounds();
+  test_cond_encoder::test_rejects_schema_5_and_misplaced_bounds();
+  test_cond_encoder::test_rejects_schema_3_without_or_contradicting_cond_encoder();
+  test_cond_encoder::test_rejects_schema_1_with_cond_encoder();
+  test_cond_encoder::test_rejects_wrong_weight_count();
 
   std::cout << "Success!" << std::endl;
 #ifdef ADDASSERT
