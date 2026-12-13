@@ -92,6 +92,17 @@ public:
     _bounded_cache_valid = false;
   }
 
+  /// \brief Declare that the condition passed to Process() is identical in every frame of a block
+  ///
+  /// Only for hosts that broadcast one vector across the block (ParametricWaveNet's knobs). Skips the
+  /// per-block constancy scan; passing a time-varying condition after this is a caller error.
+  void SetConditionIsConstant(const bool constant)
+  {
+    _condition_is_constant = constant;
+    _cache_valid = false;
+    _bounded_cache_valid = false;
+  }
+
   /// \brief Process input with conditioning
   ///
   /// Writes (input_dim x num_frames) into internal output buffer; access via GetOutput().
@@ -119,6 +130,10 @@ public:
     // is numerically unchanged either way.
     const int cond_dim = (int)get_condition_dim();
     bool cond_constant = true;
+    // [Fork] A host that guarantees a constant condition (ParametricWaveNet broadcasts one knob vector to
+    // every frame) skips this scan: it read cond_dim values per frame per FiLM per layer, and once the
+    // bound and the Conv1x1 are cached it was the largest part of what FiLM still cost.
+    if (!_condition_is_constant)
     {
       const float* NAM_RESTRICT c0 = condition.data();
       const int cond_stride = (int)condition.outerStride();
@@ -318,6 +333,7 @@ private:
   Eigen::MatrixXf _scale_shift_broadcast; // (shift?2:1)*input_dim x maxBufferSize; each col identical
   Eigen::VectorXf _cached_condition; // condition_dim; the condition the cache was built for
   bool _cache_valid = false;
+  bool _condition_is_constant = false; // see SetConditionIsConstant
 
   // [Fork, schema 4] Soft bounds on gamma/beta (see SetBounds). Zero = unbounded.
   float _gamma_bound = 0.0f;

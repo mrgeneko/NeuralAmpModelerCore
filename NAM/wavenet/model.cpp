@@ -150,6 +150,27 @@ void nam::wavenet::detail::LayerArray::SetLayerBounds(const float gamma_bound, c
   }
 }
 
+void nam::wavenet::detail::Layer::SetFilmConditionIsConstant(const bool constant)
+{
+  for (auto* f : {_conv_pre_film.get(), _conv_post_film.get(), _input_mixin_pre_film.get(), _input_mixin_post_film.get(),
+                  _activation_pre_film.get(), _activation_post_film.get(), _layer1x1_post_film.get(),
+                  _head1x1_post_film.get()})
+    if (f)
+      f->SetConditionIsConstant(constant);
+}
+
+void nam::wavenet::detail::LayerArray::SetFilmConditionIsConstant(const bool constant)
+{
+  for (auto& layer : this->_layers)
+    layer.SetFilmConditionIsConstant(constant);
+}
+
+void nam::wavenet::WaveNet::_set_film_condition_is_constant(const bool constant)
+{
+  for (auto& la : this->_layer_arrays)
+    la.SetFilmConditionIsConstant(constant);
+}
+
 // [Fork, schema 4]
 void nam::wavenet::WaveNet::_set_layer_bounds(const float gamma_bound, const float beta_bound, const float activation_bound)
 {

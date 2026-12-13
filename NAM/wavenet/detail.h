@@ -163,6 +163,8 @@ public:
 
   /// \brief [Fork, schema 4] Soft bounds on the activation_pre_film FiLM's gamma/beta (see FiLM::SetBounds).
   void SetActivationPreFilmBounds(const float gamma_bound, const float beta_bound);
+  /// [Fork] Declare the FiLM condition constant across each block (see FiLM::SetConditionIsConstant).
+  void SetFilmConditionIsConstant(const bool constant);
 
   /// \brief [Fork, schema 4] Soft saturation of the pre-activation after activation_pre_film:
   ///        h = S*tanh(h/S). 0 = off. Mirrors Layer.forward in param_train.py.
@@ -304,6 +306,7 @@ public:
 
   /// \brief [Fork, schema 4] Forward the FiLM soft bounds and activation bound to every layer.
   void SetLayerBounds(float gamma_bound, float beta_bound, float activation_bound);
+  void SetFilmConditionIsConstant(const bool constant);
 
   /// \brief Process without a given previous head input (first layer array)
   ///

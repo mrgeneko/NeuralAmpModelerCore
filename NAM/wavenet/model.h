@@ -74,6 +74,8 @@ protected:
   // [Fork, schema 4] Push the activation_pre_film FiLM soft bounds and the activation bound down
   // to every layer. Called once at construction; these carry no weights.
   void _set_layer_bounds(float gamma_bound, float beta_bound, float activation_bound);
+  // [Fork] ParametricWaveNet: every layer's FiLM sees one knob vector broadcast across the block.
+  void _set_film_condition_is_constant(bool constant);
 
   // Element-wise arrays:
   Eigen::MatrixXf _condition_input;

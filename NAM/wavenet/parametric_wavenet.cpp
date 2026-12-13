@@ -37,6 +37,9 @@ ParametricWaveNet::ParametricWaveNet(const int in_channels,
         throw std::runtime_error("ParametricWaveNet: film_condition_size does not match cond_encoder cond_size");
     _cond_vec.assign(static_cast<size_t>(_cond_encoder.cond_size()), 0.0f);
   }
+  // [Fork] Every FiLM here is conditioned on the knob matrix, which _process_condition() fills with ONE value per
+  // row across the block: tell the FiLMs so they skip the per-block constancy scan.
+  _set_film_condition_is_constant(true);
   // Safe midpoint default: every knob starts at 0.5 so the model produces audio
   // immediately without a SetKnobValues() call from the host.
   for (int i = 0; i < _num_params && i < kMaxParams; ++i) {
