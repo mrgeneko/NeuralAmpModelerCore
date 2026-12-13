@@ -182,6 +182,7 @@ int main()
   test_film::test_process_with_groups();
   test_film::test_process_with_groups_scale_only();
   test_film::test_bounded_constant_condition_cache();
+  test_film::test_constant_flag_guard();
 
   test_film_realtime_safe::test_allocation_tracking_pass();
   test_film_realtime_safe::test_allocation_tracking_fail();

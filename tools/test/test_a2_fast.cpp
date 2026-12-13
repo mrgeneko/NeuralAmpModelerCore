@@ -10,6 +10,7 @@
   #include <cassert>
   #include <cmath>
   #include <cstdint>
+  #include <cstdio>
   #include <iostream>
   #include <memory>
   #include <random>
@@ -439,7 +440,14 @@ void test_parametric_bounded_matches_generic(int channels, int num_params, bool 
 
   assert(nam::wavenet::a2_fast::is_parametric_a2_shape(cfg, nullptr, nullptr));
   if (!nam::wavenet::a2_fast::parametric_bounds_supported(channels, with_activation_bound ? 0.6f : 0.0f))
+  {
+    // [Fork] NOTE for non-arm64 builds (x86, or no NEON): the activation bound is only played on the fast
+    // path in the tiled NEON kernels (NAM_A2_TILED). Here the model takes the generic path, so this case
+    // is SKIPPED, not checked. Run the suite on arm64 to cover the activation-bound fast path.
+    std::fprintf(stderr, "SKIPPED: activation-bound fast path not built (NAM_A2_TILED is arm64/NEON only); "
+                         "channels=%d num_params=%d\n", channels, num_params);
     return; // this build/width plays the model on the generic path: nothing to compare
+  }
 
   const int weight_count = parametric_a2_weight_count(channels, num_params);
   const auto weights = make_deterministic_weights(weight_count, /*seed=*/0xB0D0B0u + channels * 100 + num_params);

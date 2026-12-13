@@ -3,6 +3,7 @@
 #include <Eigen/Dense>
 #include <cassert>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "compiler.h"
@@ -135,19 +136,16 @@ public:
     // bound and the Conv1x1 are cached it was the largest part of what FiLM still cost.
     if (!_condition_is_constant)
     {
-      const float* NAM_RESTRICT c0 = condition.data();
-      const int cond_stride = (int)condition.outerStride();
-      for (int f = 1; f < num_frames && cond_constant; f++)
-      {
-        const float* __restrict cf = c0 + f * cond_stride;
-        for (int r = 0; r < cond_dim; r++)
-          if (cf[r] != c0[r])
-          {
-            cond_constant = false;
-            break;
-          }
-      }
+      cond_constant = condition_is_constant_in_block(condition, num_frames, cond_dim);
     }
+#ifndef NDEBUG
+    else if (!condition_is_constant_in_block(condition, num_frames, cond_dim))
+    {
+      // [Fork] Debug guard for SetConditionIsConstant. Release builds skip the scan, so a host that breaks
+      // the promise would otherwise get silently wrong audio. Debug builds check it and fail loudly.
+      throw std::logic_error("FiLM: condition was declared constant (SetConditionIsConstant) but varies within the block");
+    }
+#endif
 
     const Eigen::MatrixXf* scale_shift_src;
     if (cond_constant)
@@ -334,6 +332,23 @@ private:
   Eigen::VectorXf _cached_condition; // condition_dim; the condition the cache was built for
   bool _cache_valid = false;
   bool _condition_is_constant = false; // see SetConditionIsConstant
+
+  // True when every frame of the first num_frames columns equals column 0 (the per-block scan).
+  // Takes the same Ref type as Process(): a MatrixXf parameter here would copy the condition on the heap every call.
+  static bool condition_is_constant_in_block(const Eigen::Ref<const Eigen::MatrixXf>& condition, const int num_frames,
+                                             const int cond_dim)
+  {
+    const float* NAM_RESTRICT c0 = condition.data();
+    const int cond_stride = (int)condition.outerStride();
+    for (int f = 1; f < num_frames; f++)
+    {
+      const float* __restrict cf = c0 + f * cond_stride;
+      for (int r = 0; r < cond_dim; r++)
+        if (cf[r] != c0[r])
+          return false;
+    }
+    return true;
+  }
 
   // [Fork, schema 4] Soft bounds on gamma/beta (see SetBounds). Zero = unbounded.
   float _gamma_bound = 0.0f;

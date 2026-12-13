@@ -482,6 +482,61 @@ void test_process_with_groups_scale_only()
 // cached column and broadcasts it. The result must equal the reference bound formula on every
 // frame, and must follow changes of the condition, of the bounds, and an intervening block whose
 // condition varies per frame (which overwrites the bounded buffer).
+// [Fork] SetConditionIsConstant(true) skips the per-block constancy scan in release builds. Debug
+// builds keep a guard that must reject a time-varying condition, and accept a constant one with
+// output identical to the unflagged path. Release builds (NDEBUG) have no guard to test.
+void test_constant_flag_guard()
+{
+#ifdef NDEBUG
+  return; // the guard is compiled out in release builds
+#else
+  const int cond_dim = 3;
+  const int D = 4;
+  const int N = 16;
+  std::vector<float> weights((2 * D) * cond_dim + 2 * D);
+  for (size_t i = 0; i < weights.size(); i++)
+    weights[i] = 0.4f * std::sin(0.7f * (float)i + 0.3f);
+  Eigen::MatrixXf in(D, N);
+  for (int c = 0; c < N; c++)
+    for (int r = 0; r < D; r++)
+      in(r, c) = 0.1f * (float)(r + 1) - 0.05f * (float)c;
+
+  auto make = [&](bool flagged) {
+    nam::FiLM f(cond_dim, D, /*shift=*/true);
+    f.SetMaxBufferSize(N);
+    auto it = weights.begin();
+    f.set_weights_(it);
+    f.SetConditionIsConstant(flagged);
+    return f;
+  };
+
+  // A constant condition: flagged and unflagged paths must agree exactly.
+  Eigen::MatrixXf constant(cond_dim, N);
+  for (int c = 0; c < N; c++)
+    for (int r = 0; r < cond_dim; r++)
+      constant(r, c) = 0.2f * (float)(r + 1);
+  nam::FiLM plain = make(false), flagged = make(true);
+  plain.Process(in, constant, N);
+  flagged.Process(in, constant, N);
+  assert((plain.GetOutput().leftCols(N) - flagged.GetOutput().leftCols(N)).cwiseAbs().maxCoeff() == 0.0f);
+
+  // A time-varying condition under the flag must throw, not produce audio silently.
+  Eigen::MatrixXf varying = constant;
+  varying(0, N - 1) += 0.5f;
+  nam::FiLM bad = make(true);
+  bool threw = false;
+  try
+  {
+    bad.Process(in, varying, N);
+  }
+  catch (const std::logic_error&)
+  {
+    threw = true;
+  }
+  assert(threw && "a time-varying condition under SetConditionIsConstant(true) must be rejected");
+#endif
+}
+
 void test_bounded_constant_condition_cache()
 {
   const int cond_dim = 3;
