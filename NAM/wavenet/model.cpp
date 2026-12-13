@@ -242,10 +242,10 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
     if (this->_activation_bound > 0.0f)
     {
       const float S = this->_activation_bound;
+      // Eigen's vectorised float tanh (packet math), not a scalar std::tanh per element: this runs on
+      // every sample of every layer of a bounded parametric model.
       Eigen::Ref<Eigen::MatrixXf> z = this->_z.leftCols(num_frames);
-      for (int c = 0; c < z.cols(); c++)
-        for (int r = 0; r < z.rows(); r++)
-          z(r, c) = S * std::tanh(z(r, c) / S);
+      z.array() = S * (z.array() * (1.0f / S)).tanh();
     }
   }
 

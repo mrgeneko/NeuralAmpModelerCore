@@ -53,8 +53,10 @@ public:
     // [Fork] Preallocate the scale/shift cache buffers so Process() never allocates.
     _scale_shift_broadcast.resize(_cond_to_scale_shift.get_out_channels(), maxBufferSize);
     _bounded_scale_shift.resize(_cond_to_scale_shift.get_out_channels(), maxBufferSize);
+    _bounded_col.resize(_cond_to_scale_shift.get_out_channels());
     _cached_condition.resize(get_condition_dim());
     _cache_valid = false;
+    _bounded_cache_valid = false;
   }
 
   /// \brief Set the parameters (weights) of this module
@@ -63,6 +65,7 @@ public:
   {
     _cond_to_scale_shift.set_weights_(weights);
     _cache_valid = false; // [Fork] new weights change scale/shift for any condition
+    _bounded_cache_valid = false;
   }
 
   /// \brief Get the condition dimension
@@ -86,6 +89,7 @@ public:
   {
     _gamma_bound = gamma_bound;
     _beta_bound = beta_bound;
+    _bounded_cache_valid = false;
   }
 
   /// \brief Process input with conditioning
@@ -146,6 +150,7 @@ public:
       }
       if (!hit)
       {
+        _bounded_cache_valid = false; // the raw column is about to change
         _cond_to_scale_shift.process_(condition.leftCols(1), 1); // one column, not num_frames
         // Broadcast the single column so the affine below (which reads one column per frame) is
         // unchanged; every column is bit-identical to what the per-frame Conv1x1 would produce.
@@ -156,18 +161,33 @@ public:
         _cache_valid = true;
       }
       scale_shift_src = &_scale_shift_broadcast;
+      // [Fork, schema 4] Soft-bound gamma/beta before the affine, as the trainer does. Bounds of 0
+      // (every pre-schema-4 model) leave the path untouched. With a constant condition every column
+      // is identical, so the bound (a tanh per gamma/beta element) is applied to ONE column and
+      // broadcast, and re-done only when the cached raw column changes. Applying it per frame was
+      // ~37% of the audio thread for a bounded parametric model.
+      if (_gamma_bound != 0.0f || _beta_bound > 0.0f)
+      {
+        if (!_bounded_cache_valid)
+        {
+          ApplyBounds(_scale_shift_broadcast, 1); // column 0 of _bounded_scale_shift
+          _bounded_col = _bounded_scale_shift.col(0);
+          _bounded_scale_shift.colwise() = _bounded_col;
+          _bounded_cache_valid = true;
+        }
+        scale_shift_src = &_bounded_scale_shift;
+      }
     }
     else
     {
       _cond_to_scale_shift.process_(condition, num_frames);
       _cache_valid = false; // block's scale/shift vary per frame; nothing single to cache
       scale_shift_src = &_cond_to_scale_shift.GetOutput();
+      // Time-varying condition: bound every frame. This overwrites _bounded_scale_shift.
+      _bounded_cache_valid = false;
+      if (_gamma_bound != 0.0f || _beta_bound > 0.0f)
+        scale_shift_src = &ApplyBounds(*scale_shift_src, num_frames);
     }
-    // [Fork, schema 4] Soft-bound gamma/beta before the affine, as the trainer does. Bounds of 0
-    // (every pre-schema-4 model) leave the path untouched. The bounded copy is per-frame, so the
-    // constant-condition cache above still holds the RAW conv output, which is what it should cache.
-    if (_gamma_bound != 0.0f || _beta_bound > 0.0f)
-      scale_shift_src = &ApplyBounds(*scale_shift_src, num_frames);
     const auto& scale_shift = *scale_shift_src;
 
 #ifdef NAM_USE_INLINE_GEMM
@@ -303,6 +323,11 @@ private:
   float _gamma_bound = 0.0f;
   float _beta_bound = 0.0f;
   Eigen::MatrixXf _bounded_scale_shift; // (shift?2:1)*input_dim x maxBufferSize; bounded copy
+  // Constant-condition fast path: _bounded_scale_shift holds the bounded broadcast of the cached raw
+  // column. Invalid whenever the raw cache, the bounds, the weights or the buffer size change, or a
+  // time-varying block has overwritten _bounded_scale_shift.
+  Eigen::VectorXf _bounded_col;
+  bool _bounded_cache_valid = false;
 
   // Returns the bounded copy of the raw scale/shift for the first num_frames columns. Rows
   // [0, input_dim) are gamma and, when shifting, rows [input_dim, 2*input_dim) are beta.

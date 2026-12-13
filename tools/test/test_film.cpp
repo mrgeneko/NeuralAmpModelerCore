@@ -477,4 +477,86 @@ void test_process_with_groups_scale_only()
     }
   }
 }
+
+// [Fork] Bounded FiLM with a constant (knob-style) condition applies the gamma/beta bound to one
+// cached column and broadcasts it. The result must equal the reference bound formula on every
+// frame, and must follow changes of the condition, of the bounds, and an intervening block whose
+// condition varies per frame (which overwrites the bounded buffer).
+void test_bounded_constant_condition_cache()
+{
+  const int cond_dim = 3;
+  const int D = 4;
+  const int N = 16;
+  std::vector<float> weights((2 * D) * cond_dim + 2 * D);
+  for (size_t i = 0; i < weights.size(); i++)
+    weights[i] = 0.4f * std::sin(0.7f * (float)i + 0.3f);
+
+  auto make = [&](float G, float B) {
+    nam::FiLM f(cond_dim, D, /*shift=*/true);
+    f.SetMaxBufferSize(N);
+    auto it = weights.begin();
+    f.set_weights_(it);
+    f.SetBounds(G, B);
+    return f;
+  };
+  auto run = [&](nam::FiLM& f, const Eigen::MatrixXf& in, const Eigen::MatrixXf& cond) {
+    f.Process(in, cond, N);
+    return Eigen::MatrixXf(f.GetOutput().leftCols(N));
+  };
+
+  Eigen::MatrixXf zeros = Eigen::MatrixXf::Zero(D, N), ones = Eigen::MatrixXf::Ones(D, N);
+  Eigen::MatrixXf in(D, N);
+  for (int c = 0; c < N; c++)
+    for (int r = 0; r < D; r++)
+      in(r, c) = 0.1f * (float)(r + 1) - 0.05f * (float)c;
+
+  // Raw scale/shift for a condition, read from an UNBOUNDED film: out(in=0)=shift, out(in=1)-shift=scale.
+  auto raw = [&](const Eigen::MatrixXf& cond) {
+    nam::FiLM f = make(0.0f, 0.0f);
+    Eigen::MatrixXf shift = run(f, zeros, cond);
+    Eigen::MatrixXf scale = run(f, ones, cond) - shift;
+    return std::make_pair(Eigen::VectorXf(scale.col(0)), Eigen::VectorXf(shift.col(0)));
+  };
+  auto expected = [&](const Eigen::MatrixXf& cond, float G, float B) {
+    auto rs = raw(cond);
+    Eigen::MatrixXf out(D, N);
+    for (int r = 0; r < D; r++)
+    {
+      const float g = G > 0.0f ? 1.0f + G * std::tanh((rs.first(r) - 1.0f) / G) : rs.first(r);
+      const float b = B > 0.0f ? B * std::tanh(rs.second(r) / B) : rs.second(r);
+      for (int c = 0; c < N; c++)
+        out(r, c) = in(r, c) * g + b;
+    }
+    return out;
+  };
+  auto constant_cond = [&](float a, float b, float c) {
+    Eigen::MatrixXf m(cond_dim, N);
+    for (int f = 0; f < N; f++)
+      m.col(f) << a, b, c;
+    return m;
+  };
+  auto close = [&](const Eigen::MatrixXf& a, const Eigen::MatrixXf& b) { return (a - b).cwiseAbs().maxCoeff() < 1e-5f; };
+
+  nam::FiLM film = make(0.8f, 1.5f);
+  const Eigen::MatrixXf c1 = constant_cond(0.2f, 0.9f, 0.5f);
+  const Eigen::MatrixXf c2 = constant_cond(0.7f, 0.1f, 0.3f);
+  assert(close(run(film, in, c1), expected(c1, 0.8f, 1.5f))); // first block: builds the cache
+  assert(close(run(film, in, c1), expected(c1, 0.8f, 1.5f))); // second block: served from the cache
+  assert(close(run(film, in, c2), expected(c2, 0.8f, 1.5f))); // condition changed
+
+  Eigen::MatrixXf varying(cond_dim, N); // different condition on every frame
+  for (int f = 0; f < N; f++)
+    varying.col(f) << 0.05f * f, 1.0f - 0.04f * f, 0.5f;
+  Eigen::MatrixXf got = run(film, in, varying);
+  for (int f = 0; f < N; f++)
+  {
+    Eigen::MatrixXf one = constant_cond(varying(0, f), varying(1, f), varying(2, f));
+    assert(std::abs(got(0, f) - expected(one, 0.8f, 1.5f)(0, f)) < 1e-5f);
+    assert(std::abs(got(D - 1, f) - expected(one, 0.8f, 1.5f)(D - 1, f)) < 1e-5f);
+  }
+  assert(close(run(film, in, c2), expected(c2, 0.8f, 1.5f))); // cache rebuilt after the varying block
+
+  film.SetBounds(0.3f, 0.4f); // bounds changed under an unchanged condition
+  assert(close(run(film, in, c2), expected(c2, 0.3f, 0.4f)));
+}
 } // namespace test_film
