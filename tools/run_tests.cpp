@@ -181,7 +181,6 @@ int main()
   test_film::test_process_inplace_partial_frames();
   test_film::test_process_with_groups();
   test_film::test_process_with_groups_scale_only();
-  test_film::test_bounded_constant_condition_cache();
   test_film::test_constant_flag_guard();
 
   test_film_realtime_safe::test_allocation_tracking_pass();
@@ -441,17 +440,6 @@ int main()
   test_a2_fast::test_parametric_skip_matches_generic_width7();
   test_a2_fast::test_parametric_skip_matches_generic_standard();
   test_a2_fast::test_parametric_skip_matches_generic_width9();
-  for (int ch : {3, 4, 8})
-  {
-    test_a2_fast::test_parametric_dispatch_keeps_bounds(ch, /*activation_bound=*/true, /*bounded=*/true);
-    test_a2_fast::test_parametric_dispatch_keeps_bounds(ch, /*activation_bound=*/false, /*bounded=*/true);
-    test_a2_fast::test_parametric_dispatch_keeps_bounds(ch, /*activation_bound=*/false, /*bounded=*/false);
-  }
-  for (int ch : {4, 6, 8, 9})
-  {
-    test_a2_fast::test_parametric_bounded_matches_generic(ch, 3, /*with_activation_bound=*/false);
-    test_a2_fast::test_parametric_bounded_matches_generic(ch, 3, /*with_activation_bound=*/true);
-  }
   test_a2_fast::test_parametric_odd_block_sizes_match_generic_all_widths();
   test_a2_fast::test_matches_generic_odd_block_sizes_all_widths();
   test_a2_fast::test_silence_gap_all_widths();
@@ -541,8 +529,6 @@ int main()
   test_cond_encoder::test_container_both_tiers_match_pytorch();
   test_cond_encoder::test_process_realtime_safe();
   test_cond_encoder::test_rejects_schema_2_lora();
-  test_cond_encoder::test_accepts_schema_4_bounds();
-  test_cond_encoder::test_rejects_schema_5_and_misplaced_bounds();
   test_cond_encoder::test_rejects_schema_3_without_or_contradicting_cond_encoder();
   test_cond_encoder::test_rejects_schema_1_with_cond_encoder();
   test_cond_encoder::test_rejects_wrong_weight_count();

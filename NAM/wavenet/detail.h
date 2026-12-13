@@ -161,14 +161,8 @@ public:
   /// \param maxBufferSize Maximum number of frames to process in a single call
   void SetMaxBufferSize(const int maxBufferSize);
 
-  /// \brief [Fork, schema 4] Soft bounds on the activation_pre_film FiLM's gamma/beta (see FiLM::SetBounds).
-  void SetActivationPreFilmBounds(const float gamma_bound, const float beta_bound);
   /// [Fork] Declare the FiLM condition constant across each block (see FiLM::SetConditionIsConstant).
   void SetFilmConditionIsConstant(const bool constant);
-
-  /// \brief [Fork, schema 4] Soft saturation of the pre-activation after activation_pre_film:
-  ///        h = S*tanh(h/S). 0 = off. Mirrors Layer.forward in param_train.py.
-  void SetActivationBound(const float s) { _activation_bound = s; }
 
   /// \brief Set the parameters (weights) of this module
   /// \param weights Iterator to the weights vector. Will be advanced as weights are consumed.
@@ -277,8 +271,6 @@ private:
   std::unique_ptr<FiLM> _layer1x1_post_film;
   std::unique_ptr<FiLM> _head1x1_post_film;
 
-  // [Fork, schema 4] Activation-bound saturation after activation_pre_film; 0 = off.
-  float _activation_bound = 0.0f;
 };
 
 /// \brief An array of layers with the same channels, kernel sizes, and activations
@@ -304,8 +296,6 @@ public:
   /// \param maxBufferSize Maximum number of frames to process in a single call
   void SetMaxBufferSize(const int maxBufferSize);
 
-  /// \brief [Fork, schema 4] Forward the FiLM soft bounds and activation bound to every layer.
-  void SetLayerBounds(float gamma_bound, float beta_bound, float activation_bound);
   void SetFilmConditionIsConstant(const bool constant);
 
   /// \brief Process without a given previous head input (first layer array)

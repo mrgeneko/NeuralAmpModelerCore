@@ -296,43 +296,6 @@ static bool accepts(const nlohmann::json& cfg)
   }
 }
 
-// [Fork, schema 4] Bounds are accepted at schema 4. Schema 5 (the output limiter) is newer than this build.
-void test_accepts_schema_4_bounds()
-{
-  auto cfg = single_config();
-  cfg["parametric"]["schema_version"] = 4;
-  cfg["parametric"]["type"] = "film+cond+bound";
-  cfg["parametric"]["film_bound"] = {{"gamma", 4.0}, {"beta", 20.0}};
-  cfg["parametric"]["activation_bound"] = 16.0;
-  assert(accepts(cfg));
-}
-
-void test_rejects_schema_5_and_misplaced_bounds()
-{
-  // Schema 5 (the output limiter) is newer than this build.
-  {
-    auto cfg = single_config();
-    cfg["parametric"]["schema_version"] = 5;
-    cfg["parametric"]["type"] = "film+cond+bound+limit";
-    cfg["parametric"]["film_bound"] = {{"gamma", 2.0}, {"beta", 1.0}};
-    cfg["parametric"]["output_limit"] = {{"knee", 0.9}, {"ceiling", 1.2}};
-    assert(rejects_with(cfg, "newer than this build supports"));
-  }
-  // Bounds smuggled under a schema-3 number are refused: an older number must not carry them.
-  auto cfg = single_config();
-  cfg["parametric"]["film_bound"] = {{"gamma", 2.0}, {"beta", 1.0}};
-  assert(rejects_with(cfg, "film_bound"));
-  auto cfg_act = single_config();
-  cfg_act["parametric"]["activation_bound"] = 16.0;
-  assert(rejects_with(cfg_act, "activation_bound"));
-  // The output limiter is refused even at schema 4.
-  auto cfg2 = single_config();
-  cfg2["parametric"]["schema_version"] = 4;
-  cfg2["parametric"]["type"] = "film+cond+bound";
-  cfg2["parametric"]["output_limit"] = {{"knee", 0.9}, {"ceiling", 1.2}};
-  assert(rejects_with(cfg2, "output_limit"));
-}
-
 void test_rejects_schema_3_without_or_contradicting_cond_encoder()
 {
   {

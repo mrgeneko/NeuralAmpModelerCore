@@ -133,23 +133,6 @@ void nam::wavenet::detail::Layer::SetMaxBufferSize(const int maxBufferSize)
     this->_head1x1_post_film->SetMaxBufferSize(maxBufferSize);
 }
 
-// [Fork, schema 4]
-void nam::wavenet::detail::Layer::SetActivationPreFilmBounds(const float gamma_bound, const float beta_bound)
-{
-  if (this->_activation_pre_film)
-    this->_activation_pre_film->SetBounds(gamma_bound, beta_bound);
-}
-
-// [Fork, schema 4]
-void nam::wavenet::detail::LayerArray::SetLayerBounds(const float gamma_bound, const float beta_bound, const float activation_bound)
-{
-  for (auto& layer : this->_layers)
-  {
-    layer.SetActivationPreFilmBounds(gamma_bound, beta_bound);
-    layer.SetActivationBound(activation_bound);
-  }
-}
-
 void nam::wavenet::detail::Layer::SetFilmConditionIsConstant(const bool constant)
 {
   for (auto* f : {_conv_pre_film.get(), _conv_post_film.get(), _input_mixin_pre_film.get(), _input_mixin_post_film.get(),
@@ -169,13 +152,6 @@ void nam::wavenet::WaveNet::_set_film_condition_is_constant(const bool constant)
 {
   for (auto& la : this->_layer_arrays)
     la.SetFilmConditionIsConstant(constant);
-}
-
-// [Fork, schema 4]
-void nam::wavenet::WaveNet::_set_layer_bounds(const float gamma_bound, const float beta_bound, const float activation_bound)
-{
-  for (auto& la : this->_layer_arrays)
-    la.SetLayerBounds(gamma_bound, beta_bound, activation_bound);
 }
 
 void nam::wavenet::detail::Layer::set_weights_(std::vector<float>::iterator& weights)
@@ -259,15 +235,6 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
   if (this->_activation_pre_film)
   {
     this->_activation_pre_film->Process_(this->_z, fc, num_frames); // fc = knobs (ParametricWaveNet) or audio
-    // [Fork, schema 4] Soft saturation after FiLM, before the activation: h = S*tanh(h/S).
-    if (this->_activation_bound > 0.0f)
-    {
-      const float S = this->_activation_bound;
-      // Eigen's vectorised float tanh (packet math), not a scalar std::tanh per element: this runs on
-      // every sample of every layer of a bounded parametric model.
-      Eigen::Ref<Eigen::MatrixXf> z = this->_z.leftCols(num_frames);
-      z.array() = S * (z.array() * (1.0f / S)).tanh();
-    }
   }
 
   // Step 2 & 3: activation and 1x1

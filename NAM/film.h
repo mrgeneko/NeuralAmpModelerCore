@@ -53,11 +53,8 @@ public:
     _output.resize(get_input_dim(), maxBufferSize);
     // [Fork] Preallocate the scale/shift cache buffers so Process() never allocates.
     _scale_shift_broadcast.resize(_cond_to_scale_shift.get_out_channels(), maxBufferSize);
-    _bounded_scale_shift.resize(_cond_to_scale_shift.get_out_channels(), maxBufferSize);
-    _bounded_col.resize(_cond_to_scale_shift.get_out_channels());
     _cached_condition.resize(get_condition_dim());
     _cache_valid = false;
-    _bounded_cache_valid = false;
   }
 
   /// \brief Set the parameters (weights) of this module
@@ -66,7 +63,6 @@ public:
   {
     _cond_to_scale_shift.set_weights_(weights);
     _cache_valid = false; // [Fork] new weights change scale/shift for any condition
-    _bounded_cache_valid = false;
   }
 
   /// \brief Get the condition dimension
@@ -80,19 +76,6 @@ public:
     return _do_shift ? (_cond_to_scale_shift.get_out_channels() / 2) : _cond_to_scale_shift.get_out_channels();
   }
 
-  /// \brief Set the FiLM gamma/beta soft bounds (schema 4; see param_train.py FiLM.gamma_beta)
-  ///
-  /// gamma_bound G: 0 = unbounded; G > 0: gamma = 1 + G*tanh((raw-1)/G) (gamma in (1-G, 1+G));
-  ///                G < 0: positive-only gamma = (1+|G|)*sigmoid((1+|G|)/|G|*(raw-1) - log|G|).
-  /// beta_bound B: 0 = unbounded; B > 0: beta = B*tanh(raw/B).
-  /// Applied to the raw conv1x1 output before the affine, exactly as the trainer does.
-  void SetBounds(const float gamma_bound, const float beta_bound)
-  {
-    _gamma_bound = gamma_bound;
-    _beta_bound = beta_bound;
-    _bounded_cache_valid = false;
-  }
-
   /// \brief Declare that the condition passed to Process() is identical in every frame of a block
   ///
   /// Only for hosts that broadcast one vector across the block (ParametricWaveNet's knobs). Skips the
@@ -101,7 +84,6 @@ public:
   {
     _condition_is_constant = constant;
     _cache_valid = false;
-    _bounded_cache_valid = false;
   }
 
   /// \brief Process input with conditioning
@@ -133,7 +115,7 @@ public:
     bool cond_constant = true;
     // [Fork] A host that guarantees a constant condition (ParametricWaveNet broadcasts one knob vector to
     // every frame) skips this scan: it read cond_dim values per frame per FiLM per layer, and once the
-    // bound and the Conv1x1 are cached it was the largest part of what FiLM still cost.
+    // the Conv1x1 is cached it was the largest part of what FiLM still cost.
     if (!_condition_is_constant)
     {
       cond_constant = condition_is_constant_in_block(condition, num_frames, cond_dim);
@@ -163,7 +145,6 @@ public:
       }
       if (!hit)
       {
-        _bounded_cache_valid = false; // the raw column is about to change
         _cond_to_scale_shift.process_(condition.leftCols(1), 1); // one column, not num_frames
         // Broadcast the single column so the affine below (which reads one column per frame) is
         // unchanged; every column is bit-identical to what the per-frame Conv1x1 would produce.
@@ -174,32 +155,12 @@ public:
         _cache_valid = true;
       }
       scale_shift_src = &_scale_shift_broadcast;
-      // [Fork, schema 4] Soft-bound gamma/beta before the affine, as the trainer does. Bounds of 0
-      // (every pre-schema-4 model) leave the path untouched. With a constant condition every column
-      // is identical, so the bound (a tanh per gamma/beta element) is applied to ONE column and
-      // broadcast, and re-done only when the cached raw column changes. Applying it per frame was
-      // ~37% of the audio thread for a bounded parametric model.
-      if (_gamma_bound != 0.0f || _beta_bound > 0.0f)
-      {
-        if (!_bounded_cache_valid)
-        {
-          ApplyBounds(_scale_shift_broadcast, 1); // column 0 of _bounded_scale_shift
-          _bounded_col = _bounded_scale_shift.col(0);
-          _bounded_scale_shift.colwise() = _bounded_col;
-          _bounded_cache_valid = true;
-        }
-        scale_shift_src = &_bounded_scale_shift;
-      }
     }
     else
     {
       _cond_to_scale_shift.process_(condition, num_frames);
       _cache_valid = false; // block's scale/shift vary per frame; nothing single to cache
       scale_shift_src = &_cond_to_scale_shift.GetOutput();
-      // Time-varying condition: bound every frame. This overwrites _bounded_scale_shift.
-      _bounded_cache_valid = false;
-      if (_gamma_bound != 0.0f || _beta_bound > 0.0f)
-        scale_shift_src = &ApplyBounds(*scale_shift_src, num_frames);
     }
     const auto& scale_shift = *scale_shift_src;
 
@@ -348,48 +309,6 @@ private:
           return false;
     }
     return true;
-  }
-
-  // [Fork, schema 4] Soft bounds on gamma/beta (see SetBounds). Zero = unbounded.
-  float _gamma_bound = 0.0f;
-  float _beta_bound = 0.0f;
-  Eigen::MatrixXf _bounded_scale_shift; // (shift?2:1)*input_dim x maxBufferSize; bounded copy
-  // Constant-condition fast path: _bounded_scale_shift holds the bounded broadcast of the cached raw
-  // column. Invalid whenever the raw cache, the bounds, the weights or the buffer size change, or a
-  // time-varying block has overwritten _bounded_scale_shift.
-  Eigen::VectorXf _bounded_col;
-  bool _bounded_cache_valid = false;
-
-  // Returns the bounded copy of the raw scale/shift for the first num_frames columns. Rows
-  // [0, input_dim) are gamma and, when shifting, rows [input_dim, 2*input_dim) are beta.
-  const Eigen::MatrixXf& ApplyBounds(const Eigen::MatrixXf& raw, const int num_frames)
-  {
-    const int D = static_cast<int>(get_input_dim());
-    const float G = _gamma_bound;
-    const float B = _beta_bound;
-    for (int f = 0; f < num_frames; f++)
-    {
-      for (int i = 0; i < D; i++)
-      {
-        const float r = raw(i, f);
-        float g = r;
-        if (G > 0.0f)
-          g = 1.0f + G * std::tanh((r - 1.0f) / G);
-        else if (G < 0.0f)
-        {
-          const float a = -G;
-          const float z = (1.0f + a) / a * (r - 1.0f) - std::log(a);
-          g = (1.0f + a) / (1.0f + std::exp(-z));
-        }
-        _bounded_scale_shift(i, f) = g;
-        if (_do_shift)
-        {
-          const float rb = raw(D + i, f);
-          _bounded_scale_shift(D + i, f) = (B > 0.0f) ? B * std::tanh(rb / B) : rb;
-        }
-      }
-    }
-    return _bounded_scale_shift;
   }
 };
 } // namespace nam

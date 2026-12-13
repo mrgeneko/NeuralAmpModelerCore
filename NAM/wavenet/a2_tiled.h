@@ -37,7 +37,6 @@
 
   #include <arm_neon.h>
 
-  #include <Eigen/Core> // ptanh<Packet4f> for the activation bound
 
   #include <algorithm>
   #include <type_traits>
@@ -102,15 +101,6 @@ public:
         hw_[k * C + i] = w[k][i];
     hb_ = bias;
     hscale_ = scale;
-  }
-
-  /// [Fork, schema 4] Soft saturation after FiLM, before the activation: z = S * tanh(z / S). 0 = off.
-  /// Uses Eigen's float tanh packet (the same approximation the generic path evaluates), so the two paths agree.
-  void setActivationBound(float s)
-  {
-    actS_ = s > 0.0f ? s : 0.0f;
-    actInv_ = s > 0.0f ? 1.0f / s : 0.0f;
-    havePrev_ = false; // a cached steady state belongs to the previous bound
   }
 
   /// Allocates and zeroes all state.
@@ -342,8 +332,6 @@ private:
             for (int h = 0; h < 2; ++h)
             {
               f4 zf = vfmaq_n_f32(vdupq_n_f32(bl), a[l][v][h], gl);
-              if (actS_ > 0.0f)
-                zf = vmulq_n_f32(Eigen::internal::ptanh<Eigen::internal::Packet4f>(vmulq_n_f32(zf, actInv_)), actS_);
               const f4 z = vmaxq_f32(zf, vmulq_n_f32(zf, kLeakySlope));
               vst1q_f32(ap + 8 * v + 4 * h, z);
               float* q = hp + 8 * (v0 + v) + 4 * h;
@@ -491,7 +479,6 @@ private:
   float rech_[C] = {};
   float hw_[HK * C] = {};
   float hb_ = 0.0f, hscale_ = 1.0f;
-  float actS_ = 0.0f, actInv_ = 0.0f; // activation bound S and 1/S (0 = off)
   std::vector<float> act_, cond_, out_;
   unsigned pos_ = 0;
   int F_ = 0;

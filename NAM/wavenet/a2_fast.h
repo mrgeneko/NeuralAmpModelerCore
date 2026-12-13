@@ -89,10 +89,6 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
 /// \return true if the config can be dispatched to the parametric A2 fast path.
 bool is_parametric_a2_shape(const nlohmann::json& config, int* channels, int* num_params);
 
-/// \brief [Fork] Whether the parametric fast path can play a model with these bounds at this width.
-/// The gamma/beta bounds are applied when FiLM is rebuilt and work at every width; the activation bound
-/// lives in the NEON tiled engine, so it needs that engine (aarch64 NEON, width >= 4).
-bool parametric_bounds_supported(int channels, float activation_bound);
 
 /// \brief Build a ModelConfig that instantiates the parametric A2 fast path.
 /// \pre is_parametric_a2_shape(config, ...) returned true.
