@@ -440,6 +440,12 @@ int main()
   test_a2_fast::test_parametric_skip_matches_generic_width7();
   test_a2_fast::test_parametric_skip_matches_generic_standard();
   test_a2_fast::test_parametric_skip_matches_generic_width9();
+  for (int ch : {3, 4, 8})
+  {
+    test_a2_fast::test_parametric_dispatch_keeps_bounds(ch, /*activation_bound=*/true, /*bounded=*/true);
+    test_a2_fast::test_parametric_dispatch_keeps_bounds(ch, /*activation_bound=*/false, /*bounded=*/true);
+    test_a2_fast::test_parametric_dispatch_keeps_bounds(ch, /*activation_bound=*/false, /*bounded=*/false);
+  }
   for (int ch : {4, 6, 8, 9})
   {
     test_a2_fast::test_parametric_bounded_matches_generic(ch, 3, /*with_activation_bound=*/false);

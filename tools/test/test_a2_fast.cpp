@@ -466,6 +466,38 @@ void test_parametric_bounded_matches_generic(int channels, int num_params, bool 
   }
 }
 
+
+// [Fork, schema 4] The dispatcher (create_parametric_config) must play every bounded model either on the fast path
+// or, when the build cannot honour its bounds (activation bound at width 3), on the generic path: never with a
+// bound dropped. Either way the output equals the generic reference. Also covers schema 1 (no bounds), which
+// must keep taking the fast path unchanged.
+void test_parametric_dispatch_keeps_bounds(int channels, bool activation_bound, bool bounded)
+{
+  const int num_params = 2;
+  auto cfg = build_parametric_a2_config(channels, num_params);
+  if (bounded)
+  {
+    cfg["parametric"]["schema_version"] = 4;
+    cfg["parametric"]["type"] = "film+bound";
+    cfg["parametric"]["film_bound"] = {{"gamma", 0.9f}, {"beta", 0.3f}};
+    if (activation_bound)
+      cfg["parametric"]["activation_bound"] = 0.6f;
+  }
+  const auto weights = make_deterministic_weights(parametric_a2_weight_count(channels, num_params),
+                                                  /*seed=*/0xD15BA7u + channels * 10 + (bounded ? 1 : 0));
+  auto routed = nam::wavenet::create_parametric_config(cfg, 48000.0);
+  std::vector<float> w1 = weights;
+  auto dsp_routed = routed->create(std::move(w1), 48000.0);
+  auto generic = nam::wavenet::create_parametric_config_generic(cfg, 48000.0);
+  std::vector<float> w2 = weights;
+  auto dsp_generic = generic->create(std::move(w2), 48000.0);
+  const std::vector<float> knobs = {0.25f, 0.75f};
+  dsp_routed->SetKnobValues(knobs);
+  dsp_generic->SetKnobValues(knobs);
+  const auto input = make_test_input(2048, 48000.0);
+  compare_parametric(run_dsp(*dsp_generic, input, 128), run_dsp(*dsp_routed, input, 128), channels, 128, /*tol=*/5e-5);
+}
+
 // [Fork] Host block sizes that are not a multiple of 8, and one past the 128-frame chunk, against
 // the generic WaveNet (see the parametric version below for why).
 void test_matches_generic_odd_block_sizes(int channels)

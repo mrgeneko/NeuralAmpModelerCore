@@ -36,8 +36,16 @@ all continue to work unchanged.
   front of every FiLM layer, `cond = [knobs, tanh(W2·silu(W1·knobs + b1) + b2)]`, so gamma/beta are no longer
   affine in knob position. Its weights lead the flat weight list; the shape is declared under
   `config.parametric.cond_encoder` (depth 2, SiLU/tanh, concat), and anything else is refused. The encoder runs at
-  control rate — only when the smoothed knobs change — on both the generic and the fast path. Schema 4+ (FiLM
-  gamma/beta bound, output limiter) is still refused. See `NAM/wavenet/cond_encoder.h`.
+  control rate — only when the smoothed knobs change — on both the generic and the fast path. See
+  `NAM/wavenet/cond_encoder.h`.
+* **Soft bounds (parametric `schema_version` 4).** `config.parametric.film_bound` `{gamma, beta}` softly caps the FiLM
+  scale and shift (`gamma = 1 + G·tanh((raw−1)/G)`, `beta = B·tanh(raw/B)`), and the optional
+  `config.parametric.activation_bound` `S` saturates the activation input (`S·tanh(z/S)`) after FiLM; the knob
+  encoder is optional at this schema. Both paths play bounded models: the generic path applies the bounds once
+  per buffer (the knob condition is constant across a block), and the fast path applies gamma/beta when FiLM is
+  rebuilt and the activation bound in the NEON tiled engine's epilogue (aarch64, width ≥ 4; a model the build
+  cannot honour takes the generic path, so a bound is never dropped). Schema 5 (output limiter) is refused. Schema 1
+  and 3 models are unchanged.
 * **Slimmable / multi-tier models.** `ContainerModel` holds several submodels at different capacities
   (e.g. a small/fast tier and a large/accurate tier) and switches between them at runtime via
   `SetSlimmableSize()`. Adds `GetAllowedSizes()` (the discrete sizes/channel-counts a host can pick between)

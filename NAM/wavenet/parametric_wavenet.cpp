@@ -514,9 +514,7 @@ std::unique_ptr<ModelConfig> create_parametric_config(const nlohmann::json& conf
     // [Fork] Skip-only: ParametricA2FastModel always accumulates _head_sum, so there
     // is nothing to dispatch on beyond the channel width.
     int fast_channels = 0, fast_num_params = 0;
-    // [Fork, schema 4] The fast kernels implement no soft bounds, so a bounded model must take the
-    // generic path. Playing it on the fast path would silently drop the bounds.
-    // [Fork] The fast path applies the gamma/beta bounds when FiLM is rebuilt (control rate) and the
+    // [Fork, schema 4] The fast path applies the gamma/beta bounds when FiLM is rebuilt (control rate) and the
     // activation bound in the NEON tile epilogue (a2_tiled.h). A bounded model it cannot honour takes the
     // generic path, so a bound is never silently dropped.
     if (a2_fast::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
