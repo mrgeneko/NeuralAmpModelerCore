@@ -134,6 +134,19 @@ constexpr int kParametricSchemaBounds = 4;
 /// \param config The "config" sub-object of a ParametricWaveNet model entry.
 /// \return The knob encoder's hidden width (0 = no encoder, i.e. schema 1).
 int require_supported_parametric_model(const nlohmann::json& config);
+
+/// \brief [Fork, schema 4] The soft bounds a model declares: config["parametric"]["film_bound"] {"gamma", "beta"} and
+/// ["activation_bound"]. 0 = off, which is what every earlier schema means.
+struct ParametricBounds
+{
+  float gamma = 0.0f;
+  float beta = 0.0f;
+  float activation = 0.0f;
+  bool any() const { return gamma != 0.0f || beta > 0.0f || activation > 0.0f; }
+};
+
+/// \brief Read the bounds from the "parametric" block. Throws on a malformed value.
+ParametricBounds parse_parametric_bounds(const nlohmann::json& par);
 // [Fork] END: parametric schema guard
 
 /// \brief WaveNet conditioned on external knob values via per-layer FiLM modules.

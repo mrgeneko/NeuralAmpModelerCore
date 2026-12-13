@@ -2353,7 +2353,8 @@ public:
   static constexpr int kMaxParams = ParametricWaveNet::kMaxParams;
 
   ParametricA2FastModel(std::vector<float> weights, double expected_sample_rate,
-                        int num_params, std::vector<ParametricParam> param_defs, int cond_hidden = 0);
+                        int num_params, std::vector<ParametricParam> param_defs, int cond_hidden = 0,
+                        ParametricBounds bounds = {});
   ~ParametricA2FastModel() override = default;
 
   // Thread-safe: may be called from UI thread while process() runs on audio thread.
@@ -2411,6 +2412,7 @@ private:
   std::array<FilmLayer, kNumLayers> _film_layers;
 
   // Per-layer precomputed gamma/beta (rebuilt from _knob_atoms whenever the smoothed knobs change).
+  ParametricBounds _bounds{}; // [Fork, schema 4] declared soft bounds
   std::array<std::array<float, Channels>, kNumLayers> _film_gamma{};
   std::array<std::array<float, Channels>, kNumLayers> _film_beta{};
 
@@ -2496,12 +2498,17 @@ ParametricA2FastModel<Channels>::ParametricA2FastModel(std::vector<float> weight
                                                         double expected_sample_rate,
                                                         int num_params,
                                                         std::vector<ParametricParam> param_defs,
-                                                        int cond_hidden)
+                                                        int cond_hidden, ParametricBounds bounds)
 : DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate)
 , _num_params(num_params)
 , _cond_dim(num_params + cond_hidden)
 , _param_defs(std::move(param_defs))
+, _bounds(bounds)
 {
+  // [Fork, schema 4] The activation bound is applied in the tiled engine only. The dispatcher never sends a
+  // model here that this build cannot honour; refuse a direct construction rather than drop the bound.
+  if (_bounds.activation > 0.0f && !parametric_bounds_supported(Channels, _bounds.activation))
+    throw std::runtime_error("ParametricA2FastModel: activation_bound needs the NEON tiled engine at this width");
   if (cond_hidden > 0)
   {
     _cond_encoder = CondEncoder(num_params, cond_hidden);
@@ -2537,6 +2544,7 @@ ParametricA2FastModel<Channels>::ParametricA2FastModel(std::vector<float> weight
       _tiled->setLayer(li, L.conv_w.data(), L.conv_b.data(), L.mixin_w.data(), L.l1x1_w.data(), L.l1x1_b.data());
     }
     _tiled->setHead(_head_w, _head_b, _head_scale);
+    _tiled->setActivationBound(_bounds.activation);
     _tiled->reset();
   }
   #endif
@@ -2667,6 +2675,19 @@ void ParametricA2FastModel<Channels>::_recompute_film()
         g    += w[i           * D + j] * cond[j];
         beta += w[(Channels + i) * D + j] * cond[j];
       }
+      // [Fork, schema 4] Soft bounds on the raw FiLM output, as film.h::ApplyBounds (and the trainer) do.
+      // Control rate: this only runs when the smoothed knobs moved.
+      const float G = _bounds.gamma, B = _bounds.beta;
+      if (G > 0.0f)
+        g = 1.0f + G * std::tanh((g - 1.0f) / G);
+      else if (G < 0.0f)
+      {
+        const float a = -G;
+        const float z = (1.0f + a) / a * (g - 1.0f) - std::log(a);
+        g = (1.0f + a) / (1.0f + std::exp(-z));
+      }
+      if (B > 0.0f)
+        beta = B * std::tanh(beta / B);
       _film_gamma[li][i] = g;
       _film_beta[li][i]  = beta;
     }
@@ -3906,13 +3927,14 @@ struct ParametricA2FastConfig : public ModelConfig
   int channels = 0;
   int num_params = 0;
   int cond_hidden = 0; // [Fork] knob encoder width (schema 3); 0 = none
+  ParametricBounds bounds; // [Fork, schema 4]
   std::vector<ParametricParam> param_defs;
 
   template <int C>
   std::unique_ptr<DSP> _make(std::vector<float>&& weights, double sampleRate)
   {
     return std::make_unique<ParametricA2FastModel<C>>(std::move(weights), sampleRate,
-                                                      num_params, param_defs, cond_hidden);
+                                                      num_params, param_defs, cond_hidden, bounds);
   }
 
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
@@ -4138,7 +4160,8 @@ bool is_parametric_a2_shape(const nlohmann::json& config, int* channels, int* nu
   // widens the FiLM input, which _recompute_film() handles at control rate. Whether the
   // encoder block is actually valid is decided by require_supported_parametric_model().
   const std::string type = param_it->value("type", std::string("film"));
-  if (type != "film" && type != "film+cond")
+  // [Fork, schema 4] "+bound" adds soft bounds, which the fast path implements (see parametric_bounds_supported).
+  if (type != "film" && type != "film+cond" && type != "film+bound" && type != "film+cond+bound")
     return false;
 
   if (channels)
@@ -4146,6 +4169,18 @@ bool is_parametric_a2_shape(const nlohmann::json& config, int* channels, int* nu
   if (num_params)
     *num_params = np;
   return true;
+}
+
+bool parametric_bounds_supported(int channels, float activation_bound)
+{
+  if (activation_bound <= 0.0f)
+    return true; // gamma/beta bounds are applied when FiLM is rebuilt, at every width
+#if defined(NAM_A2_TILED)
+  return channels >= tiled::kMinChannels;
+#else
+  (void)channels;
+  return false;
+#endif
 }
 
 std::unique_ptr<ModelConfig> create_parametric_a2_fast_config(const nlohmann::json& config,
@@ -4194,6 +4229,7 @@ std::unique_ptr<ModelConfig> create_parametric_a2_fast_config(const nlohmann::js
   out->channels   = ch;
   out->num_params = np;
   out->cond_hidden = cond_hidden;
+  out->bounds = parse_parametric_bounds(param_block); // [Fork, schema 4]
   out->param_defs = std::move(param_defs);
   return out;
 }

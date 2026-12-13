@@ -424,6 +424,48 @@ void test_matches_generic(int channels)
   }
 }
 
+
+// [Fork, schema 4] A bounded model played on the fast path (gamma/beta bounds applied when FiLM is rebuilt,
+// activation bound in the tiled epilogue) against the generic ParametricWaveNet, which applies the same
+// bounds per layer. Bounds are small enough to bite on the deterministic weights.
+void test_parametric_bounded_matches_generic(int channels, int num_params, bool with_activation_bound)
+{
+  auto cfg = build_parametric_a2_config(channels, num_params);
+  cfg["parametric"]["schema_version"] = 4;
+  cfg["parametric"]["type"] = "film+bound";
+  cfg["parametric"]["film_bound"] = {{"gamma", 0.9f}, {"beta", 0.3f}};
+  if (with_activation_bound)
+    cfg["parametric"]["activation_bound"] = 0.6f;
+
+  assert(nam::wavenet::a2_fast::is_parametric_a2_shape(cfg, nullptr, nullptr));
+  if (!nam::wavenet::a2_fast::parametric_bounds_supported(channels, with_activation_bound ? 0.6f : 0.0f))
+    return; // this build/width plays the model on the generic path: nothing to compare
+
+  const int weight_count = parametric_a2_weight_count(channels, num_params);
+  const auto weights = make_deterministic_weights(weight_count, /*seed=*/0xB0D0B0u + channels * 100 + num_params);
+
+  auto fast_cfg = nam::wavenet::a2_fast::create_parametric_a2_fast_config(cfg, 48000.0);
+  std::vector<float> w_fast = weights;
+  auto fast_dsp = fast_cfg->create(std::move(w_fast), 48000.0);
+  auto generic_cfg = nam::wavenet::create_parametric_config_generic(cfg, 48000.0);
+  std::vector<float> w_gen = weights;
+  auto generic_dsp = generic_cfg->create(std::move(w_gen), 48000.0);
+
+  std::vector<float> knobs(num_params);
+  for (int i = 0; i < num_params; i++)
+    knobs[i] = 0.2f + 0.6f * (static_cast<float>(i) / std::max(1, num_params));
+  fast_dsp->SetKnobValues(knobs);
+  generic_dsp->SetKnobValues(knobs);
+
+  const auto input = make_test_input(2048, 48000.0);
+  for (int block : {64, 256})
+  {
+    const auto out_generic = run_dsp(*generic_dsp, input, block);
+    const auto out_fast = run_dsp(*fast_dsp, input, block);
+    compare_parametric(out_generic, out_fast, channels, block, /*tol=*/5e-5);
+  }
+}
+
 // [Fork] Host block sizes that are not a multiple of 8, and one past the 128-frame chunk, against
 // the generic WaveNet (see the parametric version below for why).
 void test_matches_generic_odd_block_sizes(int channels)

@@ -440,6 +440,11 @@ int main()
   test_a2_fast::test_parametric_skip_matches_generic_width7();
   test_a2_fast::test_parametric_skip_matches_generic_standard();
   test_a2_fast::test_parametric_skip_matches_generic_width9();
+  for (int ch : {4, 6, 8, 9})
+  {
+    test_a2_fast::test_parametric_bounded_matches_generic(ch, 3, /*with_activation_bound=*/false);
+    test_a2_fast::test_parametric_bounded_matches_generic(ch, 3, /*with_activation_bound=*/true);
+  }
   test_a2_fast::test_parametric_odd_block_sizes_match_generic_all_widths();
   test_a2_fast::test_matches_generic_odd_block_sizes_all_widths();
   test_a2_fast::test_silence_gap_all_widths();

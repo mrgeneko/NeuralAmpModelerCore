@@ -323,16 +323,7 @@ int require_supported_parametric_model(const nlohmann::json& config)
 
 // [Fork, schema 4] Soft bounds read from config["parametric"]. Absent = 0 = off, which is what every
 // earlier schema means. Values must be finite numbers; a malformed bound would silently change audio.
-namespace
-{
-struct ParametricBounds
-{
-  float gamma = 0.0f;
-  float beta = 0.0f;
-  float activation = 0.0f;
-};
-
-ParametricBounds parse_bounds(const nlohmann::json& par)
+ParametricBounds parse_parametric_bounds(const nlohmann::json& par)
 {
   auto number = [](const nlohmann::json& j, const char* what) -> float {
     if (!j.is_number())
@@ -361,7 +352,6 @@ ParametricBounds parse_bounds(const nlohmann::json& par)
   }
   return out;
 }
-} // namespace
 
 // [Fork] BEGIN: generic construction factored out of create_parametric_config so
 // tests can build the reference (non-fast-path) model directly, independent of whether
@@ -401,7 +391,7 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
   // [Fork] Reject legacy/residual/untagged models and unknown schemas up front.
   // Returns the knob encoder width (schema 3), 0 otherwise.
   const int cond_hidden = require_supported_parametric_model(config);
-  const ParametricBounds bounds = parse_bounds(param_block); // [Fork, schema 4]
+  const ParametricBounds bounds = parse_parametric_bounds(param_block); // [Fork, schema 4]
 
   if (!param_block.contains("condition_size"))
     throw std::runtime_error("ParametricWaveNet: parametric block missing 'condition_size'");
@@ -526,11 +516,16 @@ std::unique_ptr<ModelConfig> create_parametric_config(const nlohmann::json& conf
     int fast_channels = 0, fast_num_params = 0;
     // [Fork, schema 4] The fast kernels implement no soft bounds, so a bounded model must take the
     // generic path. Playing it on the fast path would silently drop the bounds.
-    const bool has_bounds = config.contains("parametric")
-                            && (config["parametric"].contains("film_bound")
-                                || config["parametric"].contains("activation_bound"));
-    if (!has_bounds && a2_fast::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
-      return a2_fast::create_parametric_a2_fast_config(config, sampleRate);
+    // [Fork] The fast path applies the gamma/beta bounds when FiLM is rebuilt (control rate) and the
+    // activation bound in the NEON tile epilogue (a2_tiled.h). A bounded model it cannot honour takes the
+    // generic path, so a bound is never silently dropped.
+    if (a2_fast::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
+    {
+      const ParametricBounds bounds = config.contains("parametric") ? parse_parametric_bounds(config["parametric"])
+                                                                    : ParametricBounds{};
+      if (!bounds.any() || a2_fast::parametric_bounds_supported(fast_channels, bounds.activation))
+        return a2_fast::create_parametric_a2_fast_config(config, sampleRate);
+    }
   }
 #endif
   return create_parametric_config_generic(config, sampleRate);
