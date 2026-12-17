@@ -1,5 +1,13 @@
 #if defined(NAM_ENABLE_A2_FAST)
 
+  // [Fork] MSVC only defines M_PI (a POSIX/GNU cmath extension, not standard C++) when this is
+  // defined before cmath's first inclusion anywhere in the translation unit -- must come
+  // before every #include below, since model.h/parametric_wavenet.h may pull in cmath
+  // transitively first.
+  #ifndef _USE_MATH_DEFINES
+    #define _USE_MATH_DEFINES
+  #endif
+
   // Ring-buffer strategy:
   //   0 = linear memmove-rewind (variable worst-case latency, sporadic spikes)
   //   1 = pow2 + tail mirror (constant per-block work, branchless reads)
