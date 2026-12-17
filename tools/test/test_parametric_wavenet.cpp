@@ -19,7 +19,7 @@
 
 #include "NAM/get_dsp.h"
 #include "NAM/model_config.h"
-#include "NAM/wavenet/a2_fast.h"
+#include "NAM/standard/a2/model.h"
 #include "NAM/wavenet/model.h"
 #include "NAM/wavenet/parametric_wavenet.h"
 

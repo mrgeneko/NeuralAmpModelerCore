@@ -60,7 +60,7 @@
 
 #include "model.h"
 #include "../model_config.h"
-#include "a2_fast.h"
+#include "../standard/a2/model.h"
 #include "cond_encoder.h"
 #include "json.hpp"
 
@@ -167,6 +167,16 @@ public:
   // Recomputes DC blocker coefficient for the new sample rate and resets blocker state.
   // prewarm() called after Reset() naturally drives the blocker to steady state.
   void Reset(double sampleRate, int maxBufferSize) override;
+
+  // [Fork] Always warm by running the model. WaveNet's cached prewarm restores only the convolution
+  // histories, but a ParametricWaveNet also carries a DC blocker and smoothed knob state that only
+  // converge by processing, so a restored state would differ from a full prewarm.
+  using WaveNet::prewarm;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override
+  {
+    DSP::prewarm(constantInput, constantOutput);
+  }
+  bool ConstantInputGivesConstantOutput() const override { return false; }
 
 protected:
   // Returns 1 so that WaveNet::SetMaxBufferSize sizes _condition_input and _condition_output to 1×N.

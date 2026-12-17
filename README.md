@@ -21,7 +21,7 @@ all continue to work unchanged.
   unaffected). Knob changes are smoothed per-buffer (a one-pole filter) to avoid zipper noise. A hand-optimized
   fast path (`ParametricA2FastModel<Channels>`) exists alongside the generic path for channel widths 3–8,
   mirroring the non-parametric `A2FastModel` fast path this repo already had. See `NAM/wavenet/parametric_wavenet.h`
-  and `NAM/wavenet/a2_fast.h`.
+  and `NAM/standard/a2/model.h` (formerly `NAM/wavenet/a2_fast.h`).
 * **LoRA-style knob conditioning — REMOVED.** A `film+lora` mode (an additive per-knob
   weight delta on `layer1x1`, `W_effective = W_base + A(cond)@B(cond)`) existed on both the
   generic and fast paths between `cc0a4a8` and this removal. It was withdrawn because it never

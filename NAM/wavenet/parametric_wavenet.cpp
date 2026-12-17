@@ -380,13 +380,13 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
   // a2_fast.h to ensure exact agreement with training and the standard A2 fast path.
   activations::ActivationConfig leaky;
   leaky.type = activations::ActivationType::LeakyReLU;
-  leaky.negative_slope = a2_fast::kLeakySlope; // 0.01 — must match training
+  leaky.negative_slope = a2::kLeakySlope; // 0.01 — must match training
 
-  std::vector<int> kernel_sizes(a2_fast::kKernelSizes.begin(), a2_fast::kKernelSizes.end());
-  std::vector<int> dilations(a2_fast::kDilations.begin(), a2_fast::kDilations.end());
-  std::vector<activations::ActivationConfig> activation_configs(a2_fast::kNumLayers, leaky);
-  std::vector<GatingMode> gating_modes(a2_fast::kNumLayers, GatingMode::NONE);
-  std::vector<activations::ActivationConfig> secondary_activations(a2_fast::kNumLayers,
+  std::vector<int> kernel_sizes(a2::kKernelSizes.begin(), a2::kKernelSizes.end());
+  std::vector<int> dilations(a2::kDilations.begin(), a2::kDilations.end());
+  std::vector<activations::ActivationConfig> activation_configs(a2::kNumLayers, leaky);
+  std::vector<GatingMode> gating_modes(a2::kNumLayers, GatingMode::NONE);
+  std::vector<activations::ActivationConfig> secondary_activations(a2::kNumLayers,
                                                                     activations::ActivationConfig{});
 
   const Layer1x1Params layer1x1{true, 1};          // active, groups=1 (residual path)
@@ -402,7 +402,7 @@ std::unique_ptr<ModelConfig> create_parametric_config_generic(const nlohmann::js
     /*condition_size=*/   1,                      // audio → input_mixin
     /*head_size=*/        1,                      // mono output
     /*head_dilation=*/    1,                      // A2 topology is fixed; no head dilation
-    /*head_kernel_size=*/ a2_fast::kHeadKernelSize,
+    /*head_kernel_size=*/ a2::kHeadKernelSize,
     /*channels=*/         channels,
     /*bottleneck=*/       channels,               // no bottleneck reduction in A2
     std::move(kernel_sizes),
@@ -452,8 +452,8 @@ std::unique_ptr<ModelConfig> create_parametric_config(const nlohmann::json& conf
     // [Fork] Skip-only: ParametricA2FastModel always accumulates _head_sum, so there
     // is nothing to dispatch on beyond the channel width.
     int fast_channels = 0, fast_num_params = 0;
-    if (a2_fast::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
-      return a2_fast::create_parametric_a2_fast_config(config, sampleRate);
+    if (a2::is_parametric_a2_shape(config, &fast_channels, &fast_num_params))
+      return a2::create_parametric_a2_fast_config(config, sampleRate);
   }
 #endif
   return create_parametric_config_generic(config, sampleRate);

@@ -22,7 +22,7 @@
 #include "NAM/container.h"
 #include "NAM/get_dsp.h"
 #include "NAM/model_config.h"
-#include "NAM/wavenet/a2_fast.h"
+#include "NAM/standard/a2/model.h"
 #include "NAM/wavenet/cond_encoder.h"
 #include "NAM/wavenet/parametric_wavenet.h"
 #include "allocation_tracking.h"
@@ -140,9 +140,9 @@ void test_single_fast_matches_pytorch()
   const auto fx = load_fixture(kSingleFixture);
   const auto& model = fx["model"];
   int ch = 0, np = 0;
-  assert(nam::wavenet::a2_fast::is_parametric_a2_shape(model["config"], &ch, &np));
+  assert(nam::a2::is_parametric_a2_shape(model["config"], &ch, &np));
   assert(ch == 3 && np == 2);
-  auto dsp = build(nam::wavenet::a2_fast::create_parametric_a2_fast_config(model["config"], 48000.0), model);
+  auto dsp = build(nam::a2::create_parametric_a2_fast_config(model["config"], 48000.0), model);
   assert(dynamic_cast<nam::wavenet::ParametricWaveNet*>(dsp.get()) == nullptr);
   check_all_cases(*dsp, fx, 0, "fast C=3");
 }
@@ -212,7 +212,7 @@ void test_process_realtime_safe()
   auto generic = build(nam::wavenet::create_parametric_config_generic(model["config"], 48000.0), model);
   check_realtime_safe(*generic, "generic ParametricWaveNet (cond encoder) process");
 #if defined(NAM_ENABLE_A2_FAST)
-  auto fast = build(nam::wavenet::a2_fast::create_parametric_a2_fast_config(model["config"], 48000.0), model);
+  auto fast = build(nam::a2::create_parametric_a2_fast_config(model["config"], 48000.0), model);
   check_realtime_safe(*fast, "ParametricA2FastModel (cond encoder) process");
 #endif
 }

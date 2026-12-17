@@ -14,7 +14,7 @@
 #include "NAM/container.h"
 #include "NAM/get_dsp.h"
 #include "NAM/slimmable.h"
-#include "NAM/wavenet/a2_fast.h"           // [Fork] for parametric weight-count formula
+#include "NAM/standard/a2/model.h"           // [Fork] for parametric weight-count formula
 #include "NAM/wavenet/parametric_wavenet.h" // [Fork] for create_parametric_config
 
 namespace test_container
@@ -143,11 +143,11 @@ void process_and_verify(nam::DSP* dsp, int num_buffers, int buffer_size)
 // dilation pattern; see NAM/wavenet/parametric_wavenet.h's architecture overview),
 // so the weight count is a function of channel count and knob count alone. This
 // mirrors the same formula test_a2_fast.cpp's (file-local) parametric_a2_weight_count
-// uses, restated here against the public nam::wavenet::a2_fast constants since that
+// uses, restated here against the public nam::a2 constants since that
 // helper isn't exported across translation units.
 int parametric_weight_count(int channels, int num_params)
 {
-  using namespace nam::wavenet::a2_fast;
+  using namespace nam::a2;
   int total = channels; // rechannel
   for (int i = 0; i < kNumLayers; i++)
   {

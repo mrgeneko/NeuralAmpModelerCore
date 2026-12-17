@@ -44,13 +44,11 @@
   #include <cstring>
   #include <vector>
 
-  #include "a2_fast.h"
+  #include "model.h"
 
 namespace nam
 {
-namespace wavenet
-{
-namespace a2_fast
+namespace a2
 {
 namespace tiled
 {
@@ -113,6 +111,41 @@ public:
     cond_.assign(kChunk, 0.0f);
     out_.assign(kChunk, 0.0f);
     pos_ = 0;
+    havePrev_ = haveSteady_ = filled_ = false;
+    stableRun_ = 0;
+  }
+
+  /// [Fork] Prewarm cache. After a full receptive field of one constant input every history row holds
+  /// one constant, so a later prewarm with the same input can rebuild the state by filling the rows
+  /// from these captured values instead of running the network. Neither call allocates.
+  void captureConstantState()
+  {
+    auto grab = [&](Ring& r, float* dst) {
+      const size_t col = static_cast<size_t>((pos_ - 1u) & static_cast<unsigned>(r.mask));
+      for (int c = 0; c < C; ++c)
+        dst[c] = r.row(c)[col];
+    };
+    for (int li = 0; li < NL; ++li)
+      grab(ring_[li], cachedConst_[li]);
+    grab(head_, cachedConst_[NL]);
+    haveCachedConst_ = true;
+  }
+
+  bool hasCachedConstantState() const { return haveCachedConst_; }
+
+  void restoreConstantState()
+  {
+    auto put = [&](Ring& r, const float* src) {
+      for (int c = 0; c < C; ++c)
+      {
+        float* row = r.row(c);
+        std::fill(row, row + r.stride, src[c]);
+      }
+    };
+    for (int li = 0; li < NL; ++li)
+      put(ring_[li], cachedConst_[li]);
+    put(head_, cachedConst_[NL]);
+    // The silence-skip bookkeeping no longer describes the rings; recompute from the next block.
     havePrev_ = haveSteady_ = filled_ = false;
     stableRun_ = 0;
   }
@@ -488,9 +521,11 @@ private:
   bool havePrev_ = false, haveSteady_ = false, filled_ = false;
   unsigned stableRun_ = 0;
   float steadyOut_ = 0.0f;
+  // [Fork] Prewarm cache (see captureConstantState).
+  float cachedConst_[NL + 1][C] = {};
+  bool haveCachedConst_ = false;
 };
 } // namespace tiled
-} // namespace a2_fast
-} // namespace wavenet
+} // namespace a2
 } // namespace nam
 #endif
