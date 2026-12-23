@@ -15,7 +15,12 @@ bool is_parametric_a2_shape(const nlohmann::json& config, int* channels, int* nu
     return false;
   const int ch = layers_it->get<int>();
   // [Fork] widened from "3 or 8" to also allow 4, 5, 6, 7; then 9
-  if (ch != 3 && ch != 4 && ch != 5 && ch != 6 && ch != 7 && ch != 8 && ch != 9)
+  if (ch != 3 && ch != 4 && ch != 5 && ch != 6 && ch != 7 && ch != 8 && ch != 9
+  #if defined(NAM_A2_TILED)
+      // [Fork] the frame-major tiled engine takes any width; these are the ones trained or planned
+      && !(ch >= 10 && ch <= 16)
+  #endif
+  )
     return false;
 
   auto param_it = config.find("parametric");

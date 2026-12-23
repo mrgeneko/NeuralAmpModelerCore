@@ -22,6 +22,7 @@
 
   #include "NAM/dsp.h"
   #include "NAM/standard/a2/model.h"
+  #include "NAM/standard/a2/a2_tiled.h" // defines NAM_A2_TILED where the engine exists
   #include "NAM/wavenet/model.h"
   #include "NAM/wavenet/parametric_wavenet.h" // [Fork] for the parametric fast-path tests
 
@@ -345,9 +346,22 @@ void test_parametric_detector_matches_supported_widths()
     assert(np == 1);
   }
 
-  // 10 is outside the supported fast-path set {3, 4, 5, 6, 7, 8, 9}.
+  // Widths 10..16 are fast-path eligible only where the frame-major tiled engine exists (NEON or x86 SSE2 and up);
+  // 17 never is.
+  for (int channels : {10, 12, 16})
+  {
+    nlohmann::json cfg;
+    cfg["layers"] = channels;
+    cfg["head_scale"] = 1.0f;
+    cfg["parametric"]["condition_size"] = 1;
+#if defined(NAM_A2_TILED)
+    assert(nam::a2::is_parametric_a2_shape(cfg, nullptr, nullptr));
+#else
+    assert(!nam::a2::is_parametric_a2_shape(cfg, nullptr, nullptr));
+#endif
+  }
   nlohmann::json cfg;
-  cfg["layers"] = 10;
+  cfg["layers"] = 17;
   cfg["head_scale"] = 1.0f;
   cfg["parametric"]["condition_size"] = 1;
   assert(!nam::a2::is_parametric_a2_shape(cfg, nullptr, nullptr));

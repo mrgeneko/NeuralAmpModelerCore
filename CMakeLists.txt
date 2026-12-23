@@ -55,6 +55,13 @@ include_directories(SYSTEM "${NAM_DEPS_PATH}/eigen")
 # models whose config matches the A2 shape signature are routed to a hand-optimized
 # WaveNet implementation instead of the generic one. When OFF, all models go
 # through the generic path.
+# [Fork] The tiled engine (NAM/wavenet/a2_tiled.h) uses 8-lane AVX2 (16-lane-register AVX-512VL tiles) when the compiler
+# is allowed to: a generic x86-64 build gets the 4-lane SSE2 version. Measured on 42M samples at width 12: SSE2 35 s,
+# -mavx2 -mfma 22 s, -march=native on a Zen 5 15 s. Leave OFF for binaries that must run on any x86-64.
+option(NAM_NATIVE_ARCH "Compile for the build machine's CPU (-march=native); x86 only" OFF)
+if(NAM_NATIVE_ARCH AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+	add_compile_options(-march=native)
+endif()
 option(NAM_ENABLE_A2_FAST "Build the A2 fast-path WaveNet" ON)
 if(NAM_ENABLE_A2_FAST)
 	add_compile_definitions(NAM_ENABLE_A2_FAST)

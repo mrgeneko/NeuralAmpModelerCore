@@ -23,6 +23,7 @@ validated when originally added.
 import sys
 
 def gen_nonparametric(N):
+    S = "_" if N >= 10 else ""   # lw1_11 vs lw11_1: without a separator, widths >= 10 collide (lw111)
     NN = N * N
     lines = []
     lines.append(f"  else if constexpr (Channels == {N})")
@@ -86,7 +87,7 @@ def gen_nonparametric(N):
     lines.append(f"    const float {mw_decls};")
     lines.append(f"    // layer1x1 col-major: lw[b*{N} + c] is weight from bottleneck b to output c.")
     for b in range(N):
-        decls = ", ".join(f"lw{b}{c} = L.l1x1_w[{b*N+c}]" for c in range(N))
+        decls = ", ".join(f"lw{b}{S}{c} = L.l1x1_w[{b*N+c}]" for c in range(N))
         lines.append(f"    const float {decls};")
     lb_decls = ", ".join(f"lb{i} = L.l1x1_b[{i}]" for i in range(N))
     lines.append(f"    const float {lb_decls};")
@@ -113,7 +114,7 @@ def gen_nonparametric(N):
     lines.append("      // layer1x1 residual.")
     lines.append(f"      float* lin = &_layer_in[static_cast<size_t>(f) * {N}];")
     for c in range(N):
-        terms = " + ".join(f"lw{b}{c} * a{b}" for b in range(N))
+        terms = " + ".join(f"lw{b}{S}{c} * a{b}" for b in range(N))
         lines.append(f"      lin[{c}] += lb{c} + {terms};")
     lines.append("    }")
     lines.append("  }")
@@ -122,6 +123,7 @@ def gen_nonparametric(N):
 
 
 def gen_parametric(N):
+    S = "_" if N >= 10 else ""   # see gen_nonparametric
     NN = N * N
     lines = []
     lines.append(f"  else if constexpr (Channels == {N})")
@@ -181,7 +183,7 @@ def gen_parametric(N):
     lines.append(f"    const float {mw_decls};")
     lines.append("    const float* NAM_RESTRICT l1x1_src = L.l1x1_w.data();")
     for b in range(N):
-        decls = ", ".join(f"lw{b}{c} = l1x1_src[{b*N+c}]" for c in range(N))
+        decls = ", ".join(f"lw{b}{S}{c} = l1x1_src[{b*N+c}]" for c in range(N))
         lines.append(f"    const float {decls};")
     lb_decls = ", ".join(f"lb{i} = L.l1x1_b[{i}]" for i in range(N))
     lines.append(f"    const float {lb_decls};")
@@ -212,7 +214,7 @@ def gen_parametric(N):
     lines.append("      // layer1x1 residual.")
     lines.append(f"      float* lin = &_layer_in[static_cast<size_t>(f) * {N}];")
     for c in range(N):
-        terms = " + ".join(f"lw{b}{c} * a{b}" for b in range(N))
+        terms = " + ".join(f"lw{b}{S}{c} * a{b}" for b in range(N))
         lines.append(f"      lin[{c}] += lb{c} + {terms};")
     lines.append("    }")
     lines.append("  }")

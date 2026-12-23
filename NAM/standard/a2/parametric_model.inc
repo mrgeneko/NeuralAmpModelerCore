@@ -1615,6 +1615,16 @@ struct ParametricA2FastConfig : public ModelConfig
       return _make<8>(std::move(weights), sampleRate);
     if (channels == 9)
       return _make<9>(std::move(weights), sampleRate);
+  #if defined(NAM_A2_TILED)
+    // [Fork] widths the tiled engine runs (no hand-unrolled kernel exists for them)
+    if (channels == 10) return _make<10>(std::move(weights), sampleRate);
+    if (channels == 11) return _make<11>(std::move(weights), sampleRate);
+    if (channels == 12) return _make<12>(std::move(weights), sampleRate);
+    if (channels == 13) return _make<13>(std::move(weights), sampleRate);
+    if (channels == 14) return _make<14>(std::move(weights), sampleRate);
+    if (channels == 15) return _make<15>(std::move(weights), sampleRate);
+    if (channels == 16) return _make<16>(std::move(weights), sampleRate);
+  #endif
     throw std::runtime_error("ParametricA2FastConfig: unsupported channel count "
                              + std::to_string(channels));
   }

@@ -32,11 +32,18 @@
 // Clean-room: written from the A2 layer shape and this fork's weight order. It borrows nothing
 // from other NAM engines.
 
-#if defined(NAM_ENABLE_A2_FAST) && !defined(NAM_A2_TILED_DISABLE) && defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(NAM_ENABLE_A2_FAST) && !defined(NAM_A2_TILED_DISABLE) \
+  && ((defined(__aarch64__) && defined(__ARM_NEON)) || defined(__SSE2__))
   #define NAM_A2_TILED 1
 
-  #include <arm_neon.h>
-
+  #if defined(__aarch64__) && defined(__ARM_NEON)
+    #define NAM_A2_TILED_NEON 1
+    #include <arm_neon.h>
+  #else
+    // [Fork] x86: the same engine on 4-lane SSE vectors (baseline x86-64). With -mfma (or -march=native) the
+    // multiply-adds fuse. Everything below the shim is the NEON engine's code, unchanged.
+    #include <immintrin.h>
+  #endif
 
   #include <algorithm>
   #include <type_traits>
@@ -54,6 +61,65 @@ namespace tiled
 {
 /// Smallest width this engine is used for; narrower models keep the unrolled kernels.
 constexpr int kMinChannels = 4;
+
+// ---- Vector shim: the engine below is written against these, so NEON, SSE and AVX2 share one body. A group of 8
+// frames is NH vectors of VL lanes (NEON/SSE: 2 x 4; AVX2: 1 x 8). Weights are applied as scalars (fmaN), which on x86
+// is a broadcast straight from memory.
+#if defined(NAM_A2_TILED_NEON)
+using fv = float32x4_t;
+constexpr int VL = 4;
+inline fv ldv(const float* p) { return vld1q_f32(p); }
+inline void stv(float* p, fv v) { vst1q_f32(p, v); }
+inline fv dupv(float x) { return vdupq_n_f32(x); }
+inline fv addv(fv a, fv b) { return vaddq_f32(a, b); }
+inline fv mulv(fv a, fv b) { return vmulq_f32(a, b); }
+inline fv maxv(fv a, fv b) { return vmaxq_f32(a, b); }
+/// acc + x * s
+inline fv fmaN(fv acc, fv x, float s) { return vfmaq_n_f32(acc, x, s); }
+/// Accumulator vectors of 8 frames held at once: 4 outputs x 3 x 2 halves = 24 registers of NEON's 32.
+constexpr int kMaxNV = 3;
+#elif defined(__AVX2__)
+using fv = __m256;
+constexpr int VL = 8;
+inline fv ldv(const float* p) { return _mm256_loadu_ps(p); }
+inline void stv(float* p, fv v) { _mm256_storeu_ps(p, v); }
+inline fv dupv(float x) { return _mm256_set1_ps(x); }
+inline fv addv(fv a, fv b) { return _mm256_add_ps(a, b); }
+inline fv mulv(fv a, fv b) { return _mm256_mul_ps(a, b); }
+inline fv maxv(fv a, fv b) { return _mm256_max_ps(a, b); }
+inline fv fmaN(fv acc, fv x, float s)
+{
+  #if defined(__FMA__)
+  return _mm256_fmadd_ps(x, _mm256_set1_ps(s), acc);
+  #else
+  return _mm256_add_ps(acc, _mm256_mul_ps(x, _mm256_set1_ps(s)));
+  #endif
+}
+  #if defined(__AVX512VL__)
+constexpr int kMaxNV = 6; // 32 vector registers: 4 outputs x 6 = 24 accumulators
+  #else
+constexpr int kMaxNV = 3; // 16 vector registers: 12 accumulators + operands
+  #endif
+#else
+using fv = __m128;
+constexpr int VL = 4;
+inline fv ldv(const float* p) { return _mm_loadu_ps(p); }
+inline void stv(float* p, fv v) { _mm_storeu_ps(p, v); }
+inline fv dupv(float x) { return _mm_set1_ps(x); }
+inline fv addv(fv a, fv b) { return _mm_add_ps(a, b); }
+inline fv mulv(fv a, fv b) { return _mm_mul_ps(a, b); }
+inline fv maxv(fv a, fv b) { return _mm_max_ps(a, b); }
+inline fv fmaN(fv acc, fv x, float s)
+{
+  #if defined(__FMA__)
+  return _mm_fmadd_ps(x, _mm_set1_ps(s), acc);
+  #else
+  return _mm_add_ps(acc, _mm_mul_ps(x, _mm_set1_ps(s)));
+  #endif
+}
+constexpr int kMaxNV = 1; // 16 vector registers: 8 accumulators + operands
+#endif
+constexpr int NH = 8 / VL; // vectors per 8-frame group
 
 template <int C>
 class Engine
@@ -288,14 +354,12 @@ private:
     }
   };
 
-  using f4 = float32x4_t;
-
   // One accumulator tile: 4 outputs x NV vectors of 8 frames, reduced over nTap source windows.
   template <int NV, class Init, class Fin>
   static inline void tile(const float* W, int nTap, const float* const* src, int sstride, int v0, Init&& init,
                           Fin&& fin)
   {
-    f4 a[4][NV][2];
+    fv a[4][NV][NH];
     init(a);
     for (int t = 0; t < nTap; ++t)
     {
@@ -304,21 +368,33 @@ private:
       for (int i = 0; i < C; ++i)
       {
         const float* p = s + static_cast<size_t>(i) * static_cast<size_t>(sstride);
-        f4 x[NV][2];
+        fv x[NV][NH];
         for (int v = 0; v < NV; ++v)
-        {
-          x[v][0] = vld1q_f32(p + 8 * v);
-          x[v][1] = vld1q_f32(p + 8 * v + 4);
-        }
-        const f4 w = vld1q_f32(wt + 4 * i);
+          for (int h = 0; h < NH; ++h)
+            x[v][h] = ldv(p + 8 * v + VL * h);
+  #if defined(NAM_A2_TILED_NEON)
+        // one vector load of the 4 output weights, applied by lane
+        const fv w = ldv(wt + 4 * i);
         for (int v = 0; v < NV; ++v)
-          for (int h = 0; h < 2; ++h)
+          for (int h = 0; h < NH; ++h)
           {
             a[0][v][h] = vfmaq_laneq_f32(a[0][v][h], x[v][h], w, 0);
             a[1][v][h] = vfmaq_laneq_f32(a[1][v][h], x[v][h], w, 1);
             a[2][v][h] = vfmaq_laneq_f32(a[2][v][h], x[v][h], w, 2);
             a[3][v][h] = vfmaq_laneq_f32(a[3][v][h], x[v][h], w, 3);
           }
+  #else
+        // x86: each weight is a broadcast straight from memory
+        const float* w = wt + 4 * i;
+        for (int v = 0; v < NV; ++v)
+          for (int h = 0; h < NH; ++h)
+          {
+            a[0][v][h] = fmaN(a[0][v][h], x[v][h], w[0]);
+            a[1][v][h] = fmaN(a[1][v][h], x[v][h], w[1]);
+            a[2][v][h] = fmaN(a[2][v][h], x[v][h], w[2]);
+            a[3][v][h] = fmaN(a[3][v][h], x[v][h], w[3]);
+          }
+  #endif
       }
     }
     fin(a);
@@ -337,22 +413,16 @@ private:
     const unsigned hwp = pos_ & static_cast<unsigned>(head_.mask);
     tile<NV>(
       convW_[li].data() + static_cast<size_t>(ot) * K * C * 4, K, src, R.stride, v0,
-      [&](f4 (&a)[4][NV][2]) {
-        const f4 bq = vld1q_f32(convB_[li] + ot * 4), mq = vld1q_f32(mix_[li] + ot * 4);
+      [&](fv (&a)[4][NV][NH]) {
         for (int v = 0; v < NV; ++v)
-        {
-          const f4 c0 = vld1q_f32(cond_.data() + 8 * (v0 + v)), c1 = vld1q_f32(cond_.data() + 8 * (v0 + v) + 4);
-          a[0][v][0] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 0), c0, mq, 0);
-          a[0][v][1] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 0), c1, mq, 0);
-          a[1][v][0] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 1), c0, mq, 1);
-          a[1][v][1] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 1), c1, mq, 1);
-          a[2][v][0] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 2), c0, mq, 2);
-          a[2][v][1] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 2), c1, mq, 2);
-          a[3][v][0] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 3), c0, mq, 3);
-          a[3][v][1] = vfmaq_laneq_f32(vdupq_laneq_f32(bq, 3), c1, mq, 3);
-        }
+          for (int h = 0; h < NH; ++h)
+          {
+            const fv c = ldv(cond_.data() + 8 * (v0 + v) + VL * h);
+            for (int l = 0; l < 4; ++l)
+              a[l][v][h] = fmaN(dupv(convB_[li][ot * 4 + l]), c, mix_[li][ot * 4 + l]);
+          }
       },
-      [&](f4 (&a)[4][NV][2]) {
+      [&](fv (&a)[4][NV][NH]) {
         for (int l = 0; l < 4; ++l)
         {
           const int o = ot * 4 + l;
@@ -362,13 +432,13 @@ private:
           float* hp = head_.row(o) + hwp;
           const float gl = gam_[li][o], bl = bet_[li][o];
           for (int v = 0; v < NV; ++v)
-            for (int h = 0; h < 2; ++h)
+            for (int h = 0; h < NH; ++h)
             {
-              f4 zf = vfmaq_n_f32(vdupq_n_f32(bl), a[l][v][h], gl);
-              const f4 z = vmaxq_f32(zf, vmulq_n_f32(zf, kLeakySlope));
-              vst1q_f32(ap + 8 * v + 4 * h, z);
-              float* q = hp + 8 * (v0 + v) + 4 * h;
-              vst1q_f32(q, li == 0 ? z : vaddq_f32(vld1q_f32(q), z));
+              fv zf = fmaN(dupv(bl), a[l][v][h], gl);
+              const fv z = maxv(zf, mulv(zf, dupv(kLeakySlope)));
+              stv(ap + 8 * v + VL * h, z);
+              float* q = hp + 8 * (v0 + v) + VL * h;
+              stv(q, li == 0 ? z : addv(ldv(q), z));
             }
         }
       });
@@ -384,25 +454,25 @@ private:
     const float* src[1] = {act_.data()};
     tile<NV>(
       w1_[li].data() + static_cast<size_t>(ot) * C * 4, 1, src, F_, v0,
-      [&](f4 (&a)[4][NV][2]) {
+      [&](fv (&a)[4][NV][NH]) {
         for (int l = 0; l < 4; ++l)
         {
           const int o = ot * 4 + l;
           for (int v = 0; v < NV; ++v)
-            for (int h = 0; h < 2; ++h)
-              a[l][v][h] = o < C ? vaddq_f32(vld1q_f32(R.row(o) + wpI + 8 * (v0 + v) + 4 * h), vdupq_n_f32(b1_[li][o]))
-                                 : vdupq_n_f32(0.f);
+            for (int h = 0; h < NH; ++h)
+              a[l][v][h] = o < C ? addv(ldv(R.row(o) + wpI + 8 * (v0 + v) + VL * h), dupv(b1_[li][o]))
+                                 : dupv(0.f);
         }
       },
-      [&](f4 (&a)[4][NV][2]) {
+      [&](fv (&a)[4][NV][NH]) {
         for (int l = 0; l < 4; ++l)
         {
           const int o = ot * 4 + l;
           if (o >= C)
             break;
           for (int v = 0; v < NV; ++v)
-            for (int h = 0; h < 2; ++h)
-              vst1q_f32(N.row(o) + wpO + 8 * (v0 + v) + 4 * h, a[l][v][h]);
+            for (int h = 0; h < NH; ++h)
+              stv(N.row(o) + wpO + 8 * (v0 + v) + VL * h, a[l][v][h]);
         }
       });
   }
@@ -411,10 +481,11 @@ private:
   void headTile(int v0)
   {
     const unsigned mk = static_cast<unsigned>(head_.mask);
-    f4 p[4][NV][2];
+    fv p[4][NV][NH];
     for (int q = 0; q < 4; ++q)
       for (int v = 0; v < NV; ++v)
-        p[q][v][0] = p[q][v][1] = vdupq_n_f32(0.f);
+        for (int h = 0; h < NH; ++h)
+          p[q][v][h] = dupv(0.f);
     for (int k0 = 0; k0 < HK; k0 += 4)
       for (int q = 0; q < 4; ++q)
       {
@@ -427,17 +498,33 @@ private:
           const float w = hw_[k * C + i];
           for (int v = 0; v < NV; ++v)
           {
-            p[q][v][0] = vfmaq_n_f32(p[q][v][0], vld1q_f32(r + 8 * v), w);
-            p[q][v][1] = vfmaq_n_f32(p[q][v][1], vld1q_f32(r + 8 * v + 4), w);
+            for (int h = 0; h < NH; ++h)
+              p[q][v][h] = fmaN(p[q][v][h], ldv(r + 8 * v + VL * h), w);
           }
         }
       }
     for (int v = 0; v < NV; ++v)
-      for (int h = 0; h < 2; ++h)
+      for (int h = 0; h < NH; ++h)
       {
-        const f4 s = vaddq_f32(vaddq_f32(p[0][v][h], p[1][v][h]), vaddq_f32(p[2][v][h], p[3][v][h]));
-        vst1q_f32(out_.data() + 8 * (v0 + v) + 4 * h, vmulq_n_f32(vaddq_f32(s, vdupq_n_f32(hb_)), hscale_));
+        const fv s = addv(addv(p[0][v][h], p[1][v][h]), addv(p[2][v][h], p[3][v][h]));
+        stv(out_.data() + 8 * (v0 + v) + VL * h, mulv(addv(s, dupv(hb_)), dupv(hscale_)));
       }
+  }
+
+  // The widest tile (up to kMaxNV vectors) that fits the r frame vectors left.
+  template <int N, class Fn>
+  static void pick(Fn& fn, int r, int v0, int& took)
+  {
+    if constexpr (N > 1)
+    {
+      if (r < N)
+      {
+        pick<N - 1>(fn, r, v0, took);
+        return;
+      }
+    }
+    fn(std::integral_constant<int, N>{}, v0);
+    took = N;
   }
 
   // Calls fn(integral_constant<NV>, v0) over the F_/8 frame vectors in tiles of up to 3.
@@ -449,21 +536,9 @@ private:
     while (v0 < nVec)
     {
       const int r = nVec - v0;
-      if (r >= 3)
-      {
-        fn(std::integral_constant<int, 3>{}, v0);
-        v0 += 3;
-      }
-      else if (r == 2)
-      {
-        fn(std::integral_constant<int, 2>{}, v0);
-        v0 += 2;
-      }
-      else
-      {
-        fn(std::integral_constant<int, 1>{}, v0);
-        v0 += 1;
-      }
+      int took = 0;
+      pick<kMaxNV>(fn, r, v0, took);
+      v0 += took;
     }
   }
 

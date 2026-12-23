@@ -8,6 +8,11 @@
 // consults is_a2_shape() on every incoming WaveNet config and, on match,
 // instantiates an A2FastModel<Channels> instead of the generic WaveNet.
 //
+// [Fork] Parametric models of any width 4..16 run in the frame-major tiled engine (a2_tiled.h) where it exists: NEON, and
+// x86 with SSE2 (-mavx2 -mfma / -DNAM_NATIVE_ARCH=ON widen it). Hand-unrolled kernels do not scale past width 9: the
+// generated width-12 kernel (tools/gen_a2_fast_kernel.py 12 param) took 172-184 s on 42M samples against 78 s for the
+// generic path and 15-35 s for the tiled engine.
+//
 // The baseline here is correct-but-unoptimized (plain column-major loops).
 // Follow-up optimizations (unrolled GEMV, tap-major nest, factored
 // per-kernel-size helpers) plug into the same class.
